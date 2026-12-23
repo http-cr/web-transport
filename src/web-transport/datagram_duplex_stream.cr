@@ -118,9 +118,9 @@ module WebTransport
         if data = read_nonblock
           return data
         end
-        return nil if @session.closed?
+        return if @session.closed?
         if deadline && Time.instant >= deadline
-          return nil
+          return
         end
         sleep 1.millisecond
       end

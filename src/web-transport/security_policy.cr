@@ -112,34 +112,41 @@ module WebTransport
     # policy.validate!("/wt", HTTP::Headers{"origin" => "https://example.com"})
     # ```
     def validate!(path : String, headers : HTTP::Headers) : Nil
+      validate_origin!(headers)
+      validate_path!(path)
+
+      if cb = @validator
+        unless cb.call(path, headers)
+          raise SecurityError.new("Rejected by custom security validator")
+        end
+      end
+    end
+
+    private def validate_origin!(headers : HTTP::Headers) : Nil
       origin = headers["origin"]?
 
       if @require_origin && (origin.nil? || origin.empty?)
         raise SecurityError.new("Missing Origin header")
       end
 
-      unless @allowed_origins.empty?
-        if origin.nil? || origin.empty?
-          raise SecurityError.new("Missing Origin header")
-        end
+      return if @allowed_origins.empty?
 
-        normalized = normalize_origin(origin)
-        unless origin_matches?(normalized)
-          raise SecurityError.new("Origin not allowed: #{origin}")
-        end
+      if origin.nil? || origin.empty?
+        raise SecurityError.new("Missing Origin header")
       end
 
-      unless @allowed_paths.empty?
-        clean_path = path.split('?', 2).first
-        unless @allowed_paths.includes?(clean_path) || @allowed_paths.includes?(path)
-          raise SecurityError.new("Path not allowed: #{path}")
-        end
+      normalized = normalize_origin(origin)
+      unless origin_matches?(normalized)
+        raise SecurityError.new("Origin not allowed: #{origin}")
       end
+    end
 
-      if cb = @validator
-        unless cb.call(path, headers)
-          raise SecurityError.new("Rejected by custom security validator")
-        end
+    private def validate_path!(path : String) : Nil
+      return if @allowed_paths.empty?
+
+      clean_path = path.split('?', 2).first
+      unless @allowed_paths.includes?(clean_path) || @allowed_paths.includes?(path)
+        raise SecurityError.new("Path not allowed: #{path}")
       end
     end
 
@@ -159,9 +166,9 @@ module WebTransport
       uri = URI.parse(origin)
       scheme = uri.scheme
       host = uri.host
-      return nil if scheme.nil? || scheme.empty? || host.nil? || host.empty?
-      return nil if uri.user || uri.password || uri.query || uri.fragment
-      return nil unless uri.path.empty?
+      return if scheme.nil? || scheme.empty? || host.nil? || host.empty?
+      return if uri.user || uri.password || uri.query || uri.fragment
+      return unless uri.path.empty?
       uri
     rescue URI::Error
       nil
@@ -178,12 +185,7 @@ module WebTransport
 
       pattern_host = pattern_uri.host
       return false unless pattern_host && pattern_host.starts_with?("#{placeholder}.")
-
-      origin_scheme = origin_uri.scheme
-      pattern_scheme = pattern_uri.scheme
-      return false unless origin_scheme && pattern_scheme && origin_scheme == pattern_scheme
-
-      return false unless effective_port(origin_uri) == effective_port(pattern_uri)
+      return false unless same_scheme_and_port?(origin_uri, pattern_uri)
 
       origin_host = origin_uri.host
       return false unless origin_host
@@ -192,7 +194,18 @@ module WebTransport
       dot_suffix = ".#{suffix}"
       return false unless origin_host.ends_with?(dot_suffix)
 
-      subdomain = origin_host.rchop(dot_suffix)
+      valid_subdomain?(origin_host.rchop(dot_suffix))
+    end
+
+    private def same_scheme_and_port?(origin_uri : URI, pattern_uri : URI) : Bool
+      origin_scheme = origin_uri.scheme
+      pattern_scheme = pattern_uri.scheme
+      return false unless origin_scheme && pattern_scheme && origin_scheme == pattern_scheme
+
+      effective_port(origin_uri) == effective_port(pattern_uri)
+    end
+
+    private def valid_subdomain?(subdomain : String) : Bool
       return false if subdomain.empty?
 
       # Validate every subdomain label is a non-empty valid DNS label
@@ -206,7 +219,6 @@ module WebTransport
       case uri.scheme
       when "https" then 443
       when "http"  then 80
-      else              nil
       end
     end
 

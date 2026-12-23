@@ -71,7 +71,7 @@ module WebTransport
     protected def read_varint_from_underlying(underlying : IO) : UInt64?
       buf = uninitialized StaticArray(UInt8, 8)
       n = read_from_underlying(underlying, buf.to_slice[0, 1])
-      return nil if n == 0
+      return if n == 0
 
       first = buf[0]
       prefix = (first >> 6) & 0x03_u8

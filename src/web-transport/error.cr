@@ -145,8 +145,8 @@ module WebTransport
     # WebTransport::ErrorCode.from_http3(0_u64)   # => nil
     # ```
     def self.from_http3(http3_error_code : UInt64) : UInt32?
-      return nil if http3_error_code < APPLICATION_ERROR_FIRST || http3_error_code > APPLICATION_ERROR_LAST
-      return nil if (http3_error_code - 0x21_u64) % 0x1f_u64 == 0_u64
+      return if http3_error_code < APPLICATION_ERROR_FIRST || http3_error_code > APPLICATION_ERROR_LAST
+      return if (http3_error_code - 0x21_u64) % 0x1f_u64 == 0_u64
 
       shifted = http3_error_code - APPLICATION_ERROR_FIRST
       (shifted - (shifted // 0x1f_u64)).to_u32

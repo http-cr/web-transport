@@ -143,9 +143,9 @@ module WebTransport
     # end
     # ```
     def receive(max_size : Int32 = @max_message_size) : Bytes?
-      return nil if @closed
+      return if @closed
       length = read_varint_from_underlying(@underlying)
-      return nil unless length
+      return unless length
       return Bytes.empty if length == 0
       if max_size < 0 || length > max_size.to_u64
         raise StreamError.new("WebTransport message size #{length} exceeds maximum allowed size #{max_size}")

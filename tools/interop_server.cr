@@ -52,6 +52,7 @@ end
 ssl_ctx = OpenSSL::SSL::Context::Server.new
 ssl_ctx.certificate_chain = cert_path
 ssl_ctx.private_key = key_path
+ssl_ctx.alpn_protocol = "h3"
 
 server = WebTransport::Server.new(host, port, ssl_ctx) do |session|
   session.accept
@@ -92,12 +93,7 @@ cleanup = -> do
   end
 end
 
-Signal::INT.trap do
-  cleanup.call
-  exit 0
-end
-
-Signal::TERM.trap do
+Process.on_terminate do
   cleanup.call
   exit 0
 end
