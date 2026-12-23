@@ -1,5 +1,5 @@
 name: web-transport
-version: 0.1.0
+version: 1.0.0
 description: Complete WebTransport over HTTP/3 client and server shard for Crystal
 
 authors:
@@ -12,5 +12,7 @@ license: MIT
 dependencies:
   http3:
     github: http-cr/http3
+    version: ~> 1.0.0
   quic:
     github: http-cr/quic
+    version: ~> 1.0.0

@@ -15,5 +15,5 @@ require "./web-transport/client"
 require "./web-transport/server"
 
 module WebTransport
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 end
