@@ -1,7 +1,7 @@
 require "log"
 
 module WebTransport
-  # Structured logger for the `WebTransport` shard.
+  # :nodoc:
   Log = ::Log.for(self)
 
   # Base exception class for all WebTransport errors.

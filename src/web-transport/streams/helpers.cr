@@ -24,18 +24,7 @@ module WebTransport
     end
   end
 
-  # Shared low-level read and QUIC VarInt decoding helpers included by WebTransport
-  # stream wrappers (`ReceiveStream`) over `QUIC::Stream` or arbitrary `IO` instances.
-  #
-  # ```
-  # class CustomStream
-  #   include WebTransport::StreamHelpers
-  #
-  #   def next_length(io : IO) : UInt64?
-  #     read_varint_from_underlying(io)
-  #   end
-  # end
-  # ```
+  # :nodoc:
   module StreamHelpers
     protected def read_from_underlying(underlying : IO, slice : Bytes) : Int32
       return 0 if slice.empty?

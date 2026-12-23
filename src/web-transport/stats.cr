@@ -9,19 +9,29 @@ module WebTransport
   # ```
   struct DatagramStats
     # Number of incoming datagrams dropped due to queue overflow or max-age expiration.
-    property dropped_incoming : UInt64
+    getter dropped_incoming : UInt64
+    # :nodoc:
+    setter dropped_incoming : UInt64
 
     # Number of outgoing datagrams dropped before transmission because their max-age expired.
-    property expired_outgoing : UInt64
+    getter expired_outgoing : UInt64
+    # :nodoc:
+    setter expired_outgoing : UInt64
 
     # Number of transmitted datagrams declared lost by the QUIC transport.
-    property lost_outgoing : UInt64
+    getter lost_outgoing : UInt64
+    # :nodoc:
+    setter lost_outgoing : UInt64
 
     # Total number of datagrams sent on this session.
-    property sent : UInt64
+    getter sent : UInt64
+    # :nodoc:
+    setter sent : UInt64
 
     # Total number of datagrams received on this session.
-    property received : UInt64
+    getter received : UInt64
+    # :nodoc:
+    setter received : UInt64
 
     # Creates a new `DatagramStats` snapshot with all counters initialized to zero by default.
     #
@@ -49,19 +59,29 @@ module WebTransport
   # ```
   struct Stats
     # Datagram statistics for the session.
-    property datagrams : DatagramStats
+    getter datagrams : DatagramStats
+    # :nodoc:
+    setter datagrams : DatagramStats
 
     # Number of locally initiated bidirectional streams opened on this session.
-    property bidi_streams_opened : UInt64
+    getter bidi_streams_opened : UInt64
+    # :nodoc:
+    setter bidi_streams_opened : UInt64
 
     # Number of peer-initiated bidirectional streams accepted on this session.
-    property bidi_streams_accepted : UInt64
+    getter bidi_streams_accepted : UInt64
+    # :nodoc:
+    setter bidi_streams_accepted : UInt64
 
     # Number of locally initiated unidirectional streams opened on this session.
-    property uni_streams_opened : UInt64
+    getter uni_streams_opened : UInt64
+    # :nodoc:
+    setter uni_streams_opened : UInt64
 
     # Number of peer-initiated unidirectional streams accepted on this session.
-    property uni_streams_accepted : UInt64
+    getter uni_streams_accepted : UInt64
+    # :nodoc:
+    setter uni_streams_accepted : UInt64
 
     # Creates a new `Stats` snapshot with all counters initialized to zero by default.
     #

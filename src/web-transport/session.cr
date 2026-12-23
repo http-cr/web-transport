@@ -57,7 +57,7 @@ module WebTransport
       Closed
     end
 
-    # Underlying low-level `HTTP3::WebTransportSession`.
+    # :nodoc:
     getter http3_session : HTTP3::WebTransportSession
 
     # Current lifecycle `State` of the session.
