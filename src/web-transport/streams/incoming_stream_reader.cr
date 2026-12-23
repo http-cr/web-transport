@@ -1,18 +1,48 @@
 module WebTransport
-  # Idiomatic Crystal reader for W3C `incomingBidirectionalStreams` and `incomingUnidirectionalStreams`.
+  # Idiomatic Crystal reader for W3C `incomingBidirectionalStreams` and
+  # `incomingUnidirectionalStreams`.
   #
-  # Supports both pull-based iteration (`#receive`, `#each`) and push-based callbacks (`#on_stream`).
+  # Supports both pull-based consumption (`#receive`, `#each`, and `Enumerable` methods)
+  # and push-based asynchronous callbacks (`#on_stream`).
+  #
+  # ```
+  # # Push-based handling
+  # session.incoming_bidirectional_streams.on_stream do |stream|
+  #   if msg = stream.receive
+  #     stream.send(msg)
+  #   end
+  #   stream.finish
+  # end
+  #
+  # # Or pull-based handling with timeout
+  # if stream = session.incoming_unidirectional_streams.receive(timeout: 5.seconds)
+  #   puts stream.gets_to_end
+  # end
+  # ```
   class IncomingStreamReader(T)
     include Enumerable(T)
 
     @channel : Channel(T)
     @on_stream : Proc(T, Nil)?
 
+    # Creates a new `IncomingStreamReader` backed by a buffered `Channel(T)` of `capacity`.
+    #
+    # ```
+    # reader = WebTransport::IncomingStreamReader(WebTransport::BidirectionalStream).new(capacity: 128)
+    # ```
     def initialize(capacity : Int32 = 64)
       @channel = Channel(T).new(capacity)
     end
 
-    # Pull the next incoming stream, optionally bounded by `timeout`. Returns `nil` when closed or timed out.
+    # Pulls the next incoming stream, optionally bounded by `timeout`.
+    #
+    # Returns `nil` when the session closes or `timeout` elapses before a stream arrives.
+    #
+    # ```
+    # if stream = session.incoming_bidirectional_streams.receive(timeout: 5.seconds)
+    #   puts "Accepted stream #{stream.id}"
+    # end
+    # ```
     def receive(timeout : Time::Span? = nil) : T?
       if timeout
         select
@@ -26,14 +56,30 @@ module WebTransport
       end
     end
 
-    # Iterate over all incoming streams until the session closes.
+    # Yields each incoming stream until the session closes.
+    #
+    # ```
+    # session.incoming_unidirectional_streams.each do |stream|
+    #   puts "Stream #{stream.id}: #{stream.gets_to_end}"
+    # end
+    # ```
     def each(& : T ->) : Nil
       while stream = @channel.receive?
         yield stream
       end
     end
 
-    # Attach an asynchronous callback invoked in its own fiber for each incoming stream.
+    # Attaches an asynchronous callback invoked in its own fiber for each incoming
+    # stream (including any streams already buffered), returning `self`.
+    #
+    # ```
+    # session.incoming_bidirectional_streams.on_stream do |stream|
+    #   while msg = stream.receive
+    #     stream.send(msg)
+    #   end
+    #   stream.finish
+    # end
+    # ```
     def on_stream(&block : T ->) : self
       @on_stream = block
       while stream = try_receive

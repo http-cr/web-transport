@@ -3,22 +3,56 @@ require "uri"
 require "./error"
 
 module WebTransport
-  # Enforces Origin, path, and custom authentication policies on incoming WebTransport
-  # Extended CONNECT requests (draft-ietf-webtrans-http3 Section 3.3 / RFC 6454).
+  # Enforces `Origin`, path, and custom authentication policies on incoming WebTransport
+  # Extended CONNECT requests (`draft-ietf-webtrans-http3` Section 3.3 / RFC 6454).
+  #
+  # Supports exact origin matching, wildcard subdomain patterns (such as
+  # `"https://*.example.com"`), allowed request paths, mandatory `Origin` enforcement,
+  # and an arbitrary validator proc for token or cookie checks.
+  #
+  # ```
+  # policy = WebTransport::SecurityPolicy.new(
+  #   allowed_origins: ["https://example.com", "https://*.example.com"],
+  #   allowed_paths: ["/wt", "/chat"],
+  #   require_origin: true,
+  #   validator: ->(_path : String, headers : HTTP::Headers) {
+  #     headers["authorization"]?.try(&.starts_with?("Bearer ")) || false
+  #   },
+  # )
+  #
+  # policy.allowed?("/wt", HTTP::Headers{
+  #   "origin"        => "https://app.example.com",
+  #   "authorization" => "Bearer secret",
+  # }) # => true
+  # ```
   class SecurityPolicy
-    # Allowed origins (e.g. `"https://example.com"`). Empty means any origin is permitted
-    # unless `require_origin` is set.
+    # Normalized set of allowed origins (e.g. `"https://example.com"` or `"https://*.example.com"`).
+    #
+    # When empty, any origin is permitted unless `#require_origin?` is `true`.
     getter allowed_origins : Set(String)
 
-    # Allowed request paths (e.g. `"/wt"`, `"/chat"`). Empty means any path is permitted.
+    # Set of allowed request paths (e.g. `"/wt"`, `"/chat"`).
+    #
+    # When empty, any path is permitted.
     getter allowed_paths : Set(String)
 
-    # When true, requests without an `Origin` header are rejected.
+    # When `true`, incoming requests without a non-empty `Origin` header are rejected.
     property? require_origin : Bool
 
-    # Optional custom validator callback for token/cookie/origin checks.
+    # Optional custom validator callback `(path, headers) -> Bool` for token, cookie,
+    # or custom authorization checks.
     property validator : Proc(String, HTTP::Headers, Bool)?
 
+    # Creates a new `SecurityPolicy` with optional origin allowlist, path allowlist,
+    # mandatory `Origin` requirement, and custom `validator` callback.
+    #
+    # ```
+    # policy = WebTransport::SecurityPolicy.new(
+    #   allowed_origins: ["https://example.com"],
+    #   allowed_paths: ["/wt"],
+    #   require_origin: true,
+    # )
+    # ```
     def initialize(
       allowed_origins : Enumerable(String) = [] of String,
       allowed_paths : Enumerable(String) = [] of String,
@@ -31,17 +65,38 @@ module WebTransport
       allowed_paths.each { |path| @allowed_paths.add(path) }
     end
 
+    # Adds an allowed `origin` (exact or wildcard subdomain such as `"https://*.example.com"`)
+    # to the policy and returns `self` for chaining.
+    #
+    # ```
+    # policy = WebTransport::SecurityPolicy.new
+    # policy.allow_origin("https://example.com").allow_origin("https://*.example.com")
+    # ```
     def allow_origin(origin : String) : self
       @allowed_origins.add(normalize_origin(origin))
       self
     end
 
+    # Adds an allowed request `path` (e.g. `"/wt"`) to the policy and returns `self`
+    # for chaining.
+    #
+    # ```
+    # policy = WebTransport::SecurityPolicy.new
+    # policy.allow_path("/wt").allow_path("/events")
+    # ```
     def allow_path(path : String) : self
       @allowed_paths.add(path)
       self
     end
 
-    # Returns `true` if the incoming CONNECT request satisfies this policy.
+    # Returns `true` if the incoming CONNECT request for `path` and `headers`
+    # satisfies this policy, or `false` otherwise.
+    #
+    # ```
+    # policy = WebTransport::SecurityPolicy.new(allowed_paths: ["/wt"])
+    # policy.allowed?("/wt", HTTP::Headers.new)    # => true
+    # policy.allowed?("/admin", HTTP::Headers.new) # => false
+    # ```
     def allowed?(path : String, headers : HTTP::Headers) : Bool
       validate!(path, headers)
       true
@@ -49,7 +104,13 @@ module WebTransport
       false
     end
 
-    # Raises `WebTransport::SecurityError` if the incoming CONNECT request violates this policy.
+    # Validates the incoming CONNECT request for `path` and `headers`, raising
+    # `WebTransport::SecurityError` if any rule is violated.
+    #
+    # ```
+    # policy = WebTransport::SecurityPolicy.new(require_origin: true)
+    # policy.validate!("/wt", HTTP::Headers{"origin" => "https://example.com"})
+    # ```
     def validate!(path : String, headers : HTTP::Headers) : Nil
       origin = headers["origin"]?
 

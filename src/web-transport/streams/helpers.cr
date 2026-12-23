@@ -1,15 +1,41 @@
 require "http3"
 
 module WebTransport
-  # W3C `WebTransportSendStreamOptions` (https://www.w3.org/TR/webtransport/#dictdef-webtransportsendstreamoptions).
+  # W3C `WebTransportSendStreamOptions` ([spec](https://www.w3.org/TR/webtransport/#dictdef-webtransportsendstreamoptions)).
+  #
+  # Configures scheduling options (such as `#send_order`) when opening outgoing
+  # bidirectional or unidirectional streams on a `Session`.
+  #
+  # ```
+  # opts = WebTransport::SendStreamOptions.new(send_order: 100_i64)
+  # stream = session.create_unidirectional_stream(opts)
+  # ```
   struct SendStreamOptions
+    # Optional send-order priority value (`Int64`); higher values indicate higher priority.
     getter send_order : Int64?
 
+    # Creates a new `SendStreamOptions` with an optional `send_order` priority hint.
+    #
+    # ```
+    # opts = WebTransport::SendStreamOptions.new(send_order: 10_i64)
+    # opts.send_order # => 10_i64
+    # ```
     def initialize(@send_order : Int64? = nil)
     end
   end
 
-  # Shared low-level helpers for WebTransport streams wrapping QUIC streams (or any IO in tests).
+  # Shared low-level read and QUIC VarInt decoding helpers included by WebTransport
+  # stream wrappers (`ReceiveStream`) over `QUIC::Stream` or arbitrary `IO` instances.
+  #
+  # ```
+  # class CustomStream
+  #   include WebTransport::StreamHelpers
+  #
+  #   def next_length(io : IO) : UInt64?
+  #     read_varint_from_underlying(io)
+  #   end
+  # end
+  # ```
   module StreamHelpers
     protected def read_from_underlying(underlying : IO, slice : Bytes) : Int32
       return 0 if slice.empty?

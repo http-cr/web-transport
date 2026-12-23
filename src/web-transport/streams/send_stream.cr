@@ -2,34 +2,77 @@ require "http3"
 require "../error"
 
 module WebTransport
-  # W3C `WebTransportSendStream` (writable half of a bidirectional stream or a send-only unidirectional stream).
+  # W3C `WebTransportSendStream` — the writable half of a `BidirectionalStream` or a
+  # send-only unidirectional stream opened via `Session#create_unidirectional_stream`.
   #
-  # Implements Crystal's `IO` for idiomatic writes (`write`, `print`, `puts`, `<<`) alongside
-  # W3C-aligned `abort(error_code)` / `send_order` and VarInt-framed `send`.
+  # Implements Crystal's `IO` for idiomatic writes (`write`, `print`, `puts`, `<<`)
+  # alongside W3C-aligned `#abort`, `#send_order`, and QUIC VarInt length-prefixed `#send`.
+  #
+  # ```
+  # session.create_unidirectional_stream do |stream|
+  #   stream.send("structured message")
+  #   stream.write("raw bytes".to_slice)
+  # end
+  # ```
   class SendStream < IO
+    # QUIC stream ID of this send stream.
     getter id : UInt64
+
+    # Optional send-order priority value (`Int64`); higher values indicate higher priority.
     property send_order : Int64?
 
     @underlying : IO
     @closed : Bool = false
     @fin_sent : Bool = false
 
+    # Creates a new `SendStream` wrapping `underlying` (a `QUIC::Stream` or any `IO`)
+    # with optional stream `id` and `send_order`.
+    #
+    # When `underlying` is a `QUIC::Stream`, `#id` is automatically populated from it.
+    #
+    # ```
+    # io = IO::Memory.new
+    # stream = WebTransport::SendStream.new(io, send_order: 1_i64)
+    # stream.send("hello")
+    # ```
     def initialize(@underlying : IO, @id : UInt64 = 0_u64, @send_order : Int64? = nil)
       if qs = @underlying.as?(QUIC::Stream)
         @id = qs.id
       end
     end
 
+    # Always raises `IO::Error` because `SendStream` is write-only.
+    #
+    # ```
+    # begin
+    #   send_stream.read(Bytes.new(16))
+    # rescue ex : IO::Error
+    #   puts ex.message
+    # end
+    # ```
     def read(slice : Bytes) : Int32
       raise IO::Error.new("Cannot read from a WebTransport::SendStream")
     end
 
+    # Writes raw bytes from `slice` to the underlying stream.
+    #
+    # Raises `IO::Error` if the stream has already been closed or finished via `#finish`.
+    #
+    # ```
+    # send_stream.write("hello".to_slice)
+    # ```
     def write(slice : Bytes) : Nil
       raise IO::Error.new("WebTransport send stream is closed") if @closed || @fin_sent
       @underlying.write(slice) unless slice.empty?
     end
 
-    # Half-close the send side (transmits QUIC FIN).
+    # Half-closes the send side by transmitting a QUIC `FIN`, signaling a clean end
+    # of stream to the peer.
+    #
+    # ```
+    # send_stream.send("final message")
+    # send_stream.finish
+    # ```
     def finish : Nil
       return if @fin_sent || @closed
       @fin_sent = true
@@ -38,8 +81,13 @@ module WebTransport
       end
     end
 
-    # W3C `WritableStream.abort(reason)` — resets the stream with a 32-bit WebTransport
-    # application error code mapped to HTTP/3 error space (draft-ietf-webtrans-http3 §4.3).
+    # Abruptly resets the send stream (W3C `WritableStream.abort(reason)`) with a
+    # 32-bit WebTransport application `error_code` mapped to HTTP/3 error space
+    # (`draft-ietf-webtrans-http3` §4.3).
+    #
+    # ```
+    # send_stream.abort(error_code: 42_u32)
+    # ```
     def abort(error_code : UInt32 = 0_u32) : Nil
       return if @closed
       @closed = true
@@ -51,26 +99,53 @@ module WebTransport
       end
     end
 
-    # Alias for `#abort`.
+    # Alias for `#abort`. Resets the send stream with `error_code`.
+    #
+    # ```
+    # send_stream.reset(error_code: 1_u32)
+    # ```
     def reset(error_code : UInt32 = 0_u32) : Nil
       abort(error_code)
     end
 
+    # Gracefully finishes writing (sending QUIC `FIN`) and marks the stream closed.
+    #
+    # ```
+    # send_stream.close
+    # ```
     def close : Nil
       return if @closed
       finish
       @closed = true
     end
 
+    # Returns `true` if `#close` or `#abort` has been called on this stream.
+    #
+    # ```
+    # send_stream.close
+    # send_stream.closed? # => true
+    # ```
     def closed? : Bool
       @closed
     end
 
+    # Returns `true` if `#finish`, `#close`, or `#abort` has been called on this stream.
+    #
+    # ```
+    # send_stream.finish
+    # send_stream.finished_writing? # => true
+    # ```
     def finished_writing? : Bool
       @fin_sent || @closed
     end
 
-    # Send a QUIC VarInt length-prefixed message.
+    # Sends a QUIC VarInt length-prefixed `message` (`String` or `Bytes`) that can be
+    # read on the peer with `ReceiveStream#receive`.
+    #
+    # ```
+    # send_stream.send("hello world")
+    # send_stream.send(Bytes[0x01, 0x02, 0x03])
+    # ```
     def send(message : String | Bytes) : Nil
       payload = message.is_a?(String) ? message.to_slice : message
       value = payload.size.to_u64
@@ -104,6 +179,11 @@ module WebTransport
     end
   end
 
-  # Backwards-compatible alias for unidirectional send streams.
+  # Backwards-compatible alias for `SendStream` representing unidirectional send streams.
+  #
+  # ```
+  # stream : WebTransport::UnidirectionalSendStream = session.create_unidirectional_stream
+  # stream.send("hello")
+  # ```
   alias UnidirectionalSendStream = SendStream
 end

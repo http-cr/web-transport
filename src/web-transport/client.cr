@@ -8,16 +8,39 @@ require "./session"
 module WebTransport
   # Browser-aligned `WebTransport` client (`new WebTransport(url, options)`).
   #
-  # Inherits the full `WebTransport::Session` interface (`datagrams`, `create_bidirectional_stream`,
-  # `create_unidirectional_stream`, `incoming_bidirectional_streams`, `incoming_unidirectional_streams`,
-  # `ready?`, `closed?`, `draining?`, `wait_closed`, `close`, `stats`).
+  # Inherits the full `WebTransport::Session` interface (`#datagrams`,
+  # `#create_bidirectional_stream`, `#create_unidirectional_stream`,
+  # `#incoming_bidirectional_streams`, `#incoming_unidirectional_streams`,
+  # `#ready?`, `#closed?`, `#draining?`, `#wait_closed`, `#close`, `#stats`).
+  #
+  # ```
+  # WebTransport::Client.new("https://localhost:4433/wt") do |client|
+  #   client.datagrams.write("hello")
+  #   client.create_bidirectional_stream do |stream|
+  #     stream.send("ping")
+  #     puts String.new(stream.receive.not_nil!)
+  #   end
+  # end
+  # ```
   class Client < Session
+    # Parsed `https://` target `URI` for this WebTransport session.
     getter url : URI
+
+    # Configuration `Options` used to establish this client session.
     getter options : Options
 
     @http3_client : HTTP3::Client
     @owns_http3_client : Bool
 
+    # Connects to `url` with `options`, yields the `Client` to the block, and
+    # guarantees `#close` is called when the block exits.
+    #
+    # ```
+    # opts = WebTransport::Options.new(origin: "https://example.com")
+    # WebTransport::Client.new("https://localhost:4433/wt", opts) do |client|
+    #   client.datagrams.write("hello")
+    # end
+    # ```
     def self.new(url : String | URI, options : Options = Options.new, &)
       client = new(url, options)
       begin
@@ -27,6 +50,18 @@ module WebTransport
       end
     end
 
+    # Connects to `url` using keyword options, yields the `Client` to the block,
+    # and guarantees `#close` is called when the block exits.
+    #
+    # ```
+    # WebTransport::Client.new(
+    #   "https://localhost:4433/wt",
+    #   origin: "https://example.com",
+    #   timeout: 10.seconds,
+    # ) do |client|
+    #   client.datagrams.write("hello")
+    # end
+    # ```
     def self.new(
       url : String | URI,
       *,
@@ -58,6 +93,21 @@ module WebTransport
       end
     end
 
+    # Connects a new WebTransport client session to `url` using `options`.
+    #
+    # Optionally reuses an existing `http3_client` connection (used internally by
+    # `#open_session` for pooled sessions). Raises `ArgumentError` if `url` does
+    # not use the `https` scheme or is missing a host, and `SessionError` if the
+    # Extended CONNECT handshake fails.
+    #
+    # ```
+    # client = WebTransport::Client.new("https://localhost:4433/wt")
+    # begin
+    #   client.datagrams.write("ping")
+    # ensure
+    #   client.close
+    # end
+    # ```
     def initialize(
       url : String | URI,
       @options : Options = Options.new,
@@ -105,8 +155,20 @@ module WebTransport
       super(h3_wt, State::Connected)
     end
 
-    # Open an additional pooled WebTransport session sharing this client's HTTP/3 connection
-    # (equivalent to `new WebTransport(url, { allowPooling: true })` to the same origin).
+    # Opens an additional pooled WebTransport session sharing this client's underlying
+    # HTTP/3 connection (equivalent to `new WebTransport(url, { allowPooling: true })`
+    # to the same origin).
+    #
+    # Closing a pooled session does not close the shared HTTP/3 connection owned by
+    # the parent `Client`.
+    #
+    # ```
+    # WebTransport.new("https://localhost:4433/control") do |control|
+    #   media = control.open_session("/media")
+    #   media.datagrams.write("frame-1")
+    #   media.close
+    # end
+    # ```
     def open_session(path : String, origin : String? = @options.origin, headers : HTTP::Headers? = nil) : Client
       pooled_uri = URI.new(
         scheme: @url.scheme,
@@ -125,6 +187,13 @@ module WebTransport
       Client.new(pooled_uri, pooled_opts, http3_client: @http3_client)
     end
 
+    # Closes the WebTransport session with `close_code` and `reason` by sending a
+    # `CLOSE_WEBTRANSPORT_SESSION` capsule, and tears down the underlying HTTP/3
+    # client if owned by this instance.
+    #
+    # ```
+    # client.close(close_code: 0_u32, reason: "goodbye")
+    # ```
     def close(close_code : UInt32 = 0_u32, reason : String = "") : Nil
       was_closed = closed?
       super(close_code: close_code, reason: reason)
@@ -137,15 +206,40 @@ module WebTransport
     end
   end
 
-  # Browser-aligned constructor: `WebTransport.new("https://host:port/path", ...)`
+  # Browser-aligned constructor: connects a `Client` to `url` with `options`.
+  #
+  # ```
+  # client = WebTransport.new("https://localhost:4433/wt")
+  # client.datagrams.write("hello")
+  # client.close
+  # ```
   def self.new(url : String | URI, options : Options = Options.new) : Client
     Client.new(url, options)
   end
 
+  # Connects a `Client` to `url` with `options`, yields it to the block, and
+  # automatically closes the session when the block exits.
+  #
+  # ```
+  # opts = WebTransport::Options.new(timeout: 15.seconds)
+  # WebTransport.new("https://localhost:4433/wt", opts) do |client|
+  #   client.datagrams.write("hello")
+  # end
+  # ```
   def self.new(url : String | URI, options : Options = Options.new, &)
     Client.new(url, options) { |client| yield client }
   end
 
+  # Connects a `Client` to `url` using keyword options.
+  #
+  # ```
+  # client = WebTransport.new(
+  #   "https://localhost:4433/wt",
+  #   origin: "https://example.com",
+  #   congestion_control: WebTransport::CongestionControl::LowLatency,
+  # )
+  # client.close
+  # ```
   def self.new(
     url : String | URI,
     *,
@@ -171,6 +265,18 @@ module WebTransport
     Client.new(url, opts)
   end
 
+  # Connects a `Client` to `url` using keyword options, yields it to the block,
+  # and automatically closes the session when the block exits.
+  #
+  # ```
+  # WebTransport.new(
+  #   "https://localhost:4433/wt",
+  #   origin: "https://example.com",
+  #   verify_mode: OpenSSL::SSL::VerifyMode::NONE,
+  # ) do |client|
+  #   client.datagrams.write("hello")
+  # end
+  # ```
   def self.new(
     url : String | URI,
     *,
