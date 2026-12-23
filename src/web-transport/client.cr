@@ -109,7 +109,7 @@ module WebTransport
       unless @url.scheme == "https"
         raise ArgumentError.new("WebTransport URL must use https scheme: #{url}")
       end
-      host = @url.host || raise ArgumentError.new("WebTransport URL missing host: #{url}")
+      host = @url.host.try(&.presence) || raise ArgumentError.new("WebTransport URL missing host: #{url}")
       port = @url.port || 443
 
       if existing = http3_client

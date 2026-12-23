@@ -396,9 +396,13 @@ module WebTransport
     def on_stream(&block : T ->) : self
       @on_stream = block
       while stream = try_receive
-        spawn { block.call(stream) }
+        dispatch_stream(block, stream)
       end
       self
+    end
+
+    private def dispatch_stream(block : Proc(T, Nil), stream : T) : Nil
+      spawn { block.call(stream) }
     end
 
     # :nodoc:

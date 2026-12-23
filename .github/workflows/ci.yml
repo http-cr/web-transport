@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -34,12 +37,78 @@ jobs:
         run: shards install
 
       - name: Run specs
-        run: crystal spec -v
+        run: crystal spec -v --warnings=all
+
+  interop:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git for private dependencies
+        env:
+          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+        run: |
+          if [ -n "$GH_TOKEN" ]; then
+            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
+          fi
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: latest
+
+      - name: Install dependencies
+        run: shards install
+
+      - name: Set up Python and install aioquic
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install aioquic
+        run: python3 -m pip install --upgrade pip aioquic
+
+      - name: Build interop server
+        run: crystal build --warnings=all -o /tmp/wt_interop_server tools/interop_server.cr
+
+      - name: Run aioquic WebTransport interop tests
+        run: |
+          set -euo pipefail
+          CERT_DIR=$(mktemp -d)
+          READY_FILE="${CERT_DIR}/ready.port"
+          openssl req -x509 -newkey rsa:2048 \
+            -keyout "${CERT_DIR}/server.key" \
+            -out "${CERT_DIR}/server.crt" \
+            -days 1 -nodes -subj "/CN=localhost"
+
+          WT_INTEROP_HOST=127.0.0.1 \
+          WT_INTEROP_PORT=4433 \
+          WT_INTEROP_CERT="${CERT_DIR}/server.crt" \
+          WT_INTEROP_KEY="${CERT_DIR}/server.key" \
+          WT_INTEROP_READY_FILE="${READY_FILE}" \
+          /tmp/wt_interop_server &
+          SERVER_PID=$!
+
+          trap 'kill "${SERVER_PID}" 2>/dev/null || true; rm -rf "${CERT_DIR}"' EXIT
+
+          for _ in $(seq 1 50); do
+            if [ -s "${READY_FILE}" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+
+          if [ ! -s "${READY_FILE}" ]; then
+            echo "Interop server failed to start" >&2
+            exit 1
+          fi
+
+          PORT=$(cat "${READY_FILE}")
+          python3 tools/interop_aioquic_wt.py --host 127.0.0.1 --port "${PORT}" --path /wt
 
   lint:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
 
     steps:
       - uses: actions/checkout@v4
