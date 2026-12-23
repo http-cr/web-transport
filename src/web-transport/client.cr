@@ -24,8 +24,8 @@ module WebTransport
   # W3C `WebTransportOptions` (https://www.w3.org/TR/webtransport/#dictdef-webtransportoptions),
   # extended with Crystal TLS and header options.
   struct Options
-    property allow_pooling : Bool
-    property require_unreliable : Bool
+    property? allow_pooling : Bool
+    property? require_unreliable : Bool
     property congestion_control : CongestionControl
     property server_certificate_hashes : Array(CertificateHash)?
     property origin : String?
@@ -52,7 +52,7 @@ module WebTransport
   #
   # Inherits the full `WebTransport::Session` interface (`datagrams`, `create_bidirectional_stream`,
   # `create_unidirectional_stream`, `incoming_bidirectional_streams`, `incoming_unidirectional_streams`,
-  # `ready?`, `closed?`, `draining?`, `wait_closed`, `close`, `get_stats`).
+  # `ready?`, `closed?`, `draining?`, `wait_closed`, `close`, `stats`).
   class Client < Session
     getter url : URI
     getter options : Options
@@ -185,7 +185,7 @@ module WebTransport
   end
 
   def self.new(url : String | URI, options : Options = Options.new, &)
-    Client.new(url, options) { |wt| yield wt }
+    Client.new(url, options) { |client| yield client }
   end
 
   def self.new(
@@ -236,6 +236,6 @@ module WebTransport
       verify_mode: verify_mode,
       ssl_context: ssl_context,
       timeout: timeout
-    ) { |wt| yield wt }
+    ) { |client| yield client }
   end
 end

@@ -26,9 +26,9 @@ module WebTransport
       @validator : Proc(String, HTTP::Headers, Bool)? = nil,
     )
       @allowed_origins = Set(String).new
-      allowed_origins.each { |o| @allowed_origins.add(normalize_origin(o)) }
+      allowed_origins.each { |origin| @allowed_origins.add(normalize_origin(origin)) }
       @allowed_paths = Set(String).new
-      allowed_paths.each { |p| @allowed_paths.add(p) }
+      allowed_paths.each { |path| @allowed_paths.add(path) }
     end
 
     def allow_origin(origin : String) : self
@@ -83,16 +83,69 @@ module WebTransport
     end
 
     private def origin_matches?(normalized : String) : Bool
+      origin_uri = parse_origin_uri(normalized)
+      return false unless origin_uri
+
       return true if @allowed_origins.includes?(normalized)
 
-      # Support simple wildcard subdomain patterns like "https://*.example.com"
+      # Support wildcard subdomain patterns like "https://*.example.com" or "https://*.example.com:8443"
       @allowed_origins.any? do |pattern|
-        if pattern.includes?("*.")
-          prefix, suffix = pattern.split("*.", 2)
-          normalized.starts_with?(prefix) && normalized.ends_with?(".#{suffix}")
-        else
-          false
-        end
+        wildcard_origin_match?(origin_uri, pattern)
+      end
+    end
+
+    private def parse_origin_uri(origin : String) : URI?
+      uri = URI.parse(origin)
+      scheme = uri.scheme
+      host = uri.host
+      return nil if scheme.nil? || scheme.empty? || host.nil? || host.empty?
+      return nil if uri.user || uri.password || uri.query || uri.fragment
+      return nil unless uri.path.empty?
+      uri
+    rescue URI::Error
+      nil
+    end
+
+    private def wildcard_origin_match?(origin_uri : URI, pattern : String) : Bool
+      return false unless pattern.includes?("*.")
+
+      # Replace the leading "*." host wildcard with a placeholder label so URI.parse can validate structure
+      placeholder = "__wt_wildcard__"
+      substituted = pattern.sub("*.", "#{placeholder}.")
+      pattern_uri = parse_origin_uri(substituted)
+      return false unless pattern_uri
+
+      pattern_host = pattern_uri.host
+      return false unless pattern_host && pattern_host.starts_with?("#{placeholder}.")
+
+      origin_scheme = origin_uri.scheme
+      pattern_scheme = pattern_uri.scheme
+      return false unless origin_scheme && pattern_scheme && origin_scheme == pattern_scheme
+
+      return false unless effective_port(origin_uri) == effective_port(pattern_uri)
+
+      origin_host = origin_uri.host
+      return false unless origin_host
+
+      suffix = pattern_host.lchop("#{placeholder}.")
+      dot_suffix = ".#{suffix}"
+      return false unless origin_host.ends_with?(dot_suffix)
+
+      subdomain = origin_host.rchop(dot_suffix)
+      return false if subdomain.empty?
+
+      # Validate every subdomain label is a non-empty valid DNS label
+      subdomain.split('.').all? do |label|
+        !label.empty? && label.matches?(/\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\z/)
+      end
+    end
+
+    private def effective_port(uri : URI) : Int32?
+      return uri.port if uri.port
+      case uri.scheme
+      when "https" then 443
+      when "http"  then 80
+      else              nil
       end
     end
 

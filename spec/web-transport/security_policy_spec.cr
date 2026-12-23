@@ -21,8 +21,42 @@ describe WebTransport::SecurityPolicy do
 
     policy.allowed?("/wt", HTTP::Headers{"origin" => "https://example.com"}).should be_true
     policy.allowed?("/wt", HTTP::Headers{"origin" => "https://api.trusted.dev"}).should be_true
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://sub.api.trusted.dev"}).should be_true
     policy.allowed?("/wt", HTTP::Headers{"origin" => "https://evil.com"}).should be_false
     policy.allowed?("/wt", HTTP::Headers.new).should be_false
+  end
+
+  it "rejects wildcard origin bypass attempts" do
+    policy = WebTransport::SecurityPolicy.new(
+      allowed_origins: ["https://*.trusted.dev"]
+    )
+
+    # Query, path, and fragment smuggling
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://evil.com/?x=.trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://evil.com/.trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://evil.com#.trusted.dev"}).should be_false
+
+    # Missing or malformed subdomain labels
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://.trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://..trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://a..trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://eviltrusted.dev"}).should be_false
+
+    # Scheme and port mismatches
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "http://api.trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://api.trusted.dev:8443"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://user@.trusted.dev"}).should be_false
+  end
+
+  it "validates explicit ports on wildcard origins" do
+    policy = WebTransport::SecurityPolicy.new(
+      allowed_origins: ["https://*.trusted.dev:8443"]
+    )
+
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://api.trusted.dev:8443"}).should be_true
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://api.trusted.dev"}).should be_false
+    policy.allowed?("/wt", HTTP::Headers{"origin" => "https://api.trusted.dev:9443"}).should be_false
   end
 
   it "enforces path allowlists ignoring query parameters" do

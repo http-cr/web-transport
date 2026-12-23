@@ -4,10 +4,16 @@ require "./error"
 module WebTransport
   # W3C `WebTransportCloseInfo` (https://www.w3.org/TR/webtransport/#dictdef-webtransportcloseinfo).
   struct CloseInfo
+    # Maximum UTF-8 byte length for the close reason per draft-ietf-webtrans-http3 Section 5.
+    MAX_REASON_BYTES = 1024
+
     getter close_code : UInt32
     getter reason : String
 
     def initialize(@close_code : UInt32 = 0_u32, @reason : String = "")
+      if @reason.bytesize > MAX_REASON_BYTES
+        raise ArgumentError.new("WebTransport close reason exceeds #{MAX_REASON_BYTES} bytes (got #{@reason.bytesize})")
+      end
     end
   end
 
@@ -36,38 +42,52 @@ module WebTransport
       end
     end
 
-    protected def read_exact_from_underlying(underlying : IO, count : Int32) : Bytes
-      buf = Bytes.new(count)
+    protected def read_exact_into(underlying : IO, buf : Bytes) : Nil
       offset = 0
+      count = buf.size
       while offset < count
         n = read_from_underlying(underlying, buf[offset, count - offset])
         raise IO::EOFError.new("Unexpected EOF on WebTransport stream") if n == 0
         offset += n
       end
+    end
+
+    protected def read_exact_from_underlying(underlying : IO, count : Int32) : Bytes
+      buf = Bytes.new(count)
+      read_exact_into(underlying, buf)
       buf
     end
 
     protected def read_varint_from_underlying(underlying : IO) : UInt64?
-      first = Bytes.new(1)
-      n = read_from_underlying(underlying, first)
+      buf = uninitialized StaticArray(UInt8, 8)
+      n = read_from_underlying(underlying, buf.to_slice[0, 1])
       return nil if n == 0
 
-      prefix = (first[0] >> 6) & 0x03_u8
-      total_len = case prefix
-                  when 0 then 1
-                  when 1 then 2
-                  when 2 then 4
-                  else        8
-                  end
+      first = buf[0]
+      prefix = (first >> 6) & 0x03_u8
 
-      if total_len == 1
-        (first[0] & 0x3f_u8).to_u64
+      case prefix
+      when 0_u8
+        (first & 0x3f_u8).to_u64
+      when 1_u8
+        read_exact_into(underlying, buf.to_slice[1, 1])
+        ((first.to_u64 & 0x3f_u64) << 8) | buf[1].to_u64
+      when 2_u8
+        read_exact_into(underlying, buf.to_slice[1, 3])
+        ((first.to_u64 & 0x3f_u64) << 24) |
+          (buf[1].to_u64 << 16) |
+          (buf[2].to_u64 << 8) |
+          buf[3].to_u64
       else
-        raw = Bytes.new(total_len)
-        raw[0] = first[0]
-        rem = read_exact_from_underlying(underlying, total_len - 1)
-        rem.copy_to(raw[1, total_len - 1])
-        HTTP3::VarInt.decode(raw)
+        read_exact_into(underlying, buf.to_slice[1, 7])
+        ((first.to_u64 & 0x3f_u64) << 56) |
+          (buf[1].to_u64 << 48) |
+          (buf[2].to_u64 << 40) |
+          (buf[3].to_u64 << 32) |
+          (buf[4].to_u64 << 24) |
+          (buf[5].to_u64 << 16) |
+          (buf[6].to_u64 << 8) |
+          buf[7].to_u64
       end
     end
   end
@@ -143,7 +163,33 @@ module WebTransport
     # Send a QUIC VarInt length-prefixed message.
     def send(message : String | Bytes) : Nil
       payload = message.is_a?(String) ? message.to_slice : message
-      write(HTTP3::VarInt.encode(payload.size.to_u64))
+      value = payload.size.to_u64
+      buf = uninitialized StaticArray(UInt8, 8)
+      len = if value <= 63_u64
+              buf[0] = value.to_u8
+              1
+            elsif value <= 16_383_u64
+              buf[0] = 0x40_u8 | ((value >> 8) & 0x3f_u64).to_u8
+              buf[1] = (value & 0xff_u64).to_u8
+              2
+            elsif value <= 1_073_741_823_u64
+              buf[0] = 0x80_u8 | ((value >> 24) & 0x3f_u64).to_u8
+              buf[1] = ((value >> 16) & 0xff_u64).to_u8
+              buf[2] = ((value >> 8) & 0xff_u64).to_u8
+              buf[3] = (value & 0xff_u64).to_u8
+              4
+            else
+              buf[0] = 0xc0_u8 | ((value >> 56) & 0x3f_u64).to_u8
+              buf[1] = ((value >> 48) & 0xff_u64).to_u8
+              buf[2] = ((value >> 40) & 0xff_u64).to_u8
+              buf[3] = ((value >> 32) & 0xff_u64).to_u8
+              buf[4] = ((value >> 24) & 0xff_u64).to_u8
+              buf[5] = ((value >> 16) & 0xff_u64).to_u8
+              buf[6] = ((value >> 8) & 0xff_u64).to_u8
+              buf[7] = (value & 0xff_u64).to_u8
+              8
+            end
+      write(buf.to_slice[0, len])
       write(payload) unless payload.empty?
     end
   end
@@ -155,12 +201,15 @@ module WebTransport
   class ReceiveStream < IO
     include StreamHelpers
 
+    DEFAULT_MAX_MESSAGE_SIZE = 16 * 1024 * 1024
+
     getter id : UInt64
+    property max_message_size : Int32
 
     @underlying : IO
     @closed : Bool = false
 
-    def initialize(@underlying : IO, @id : UInt64 = 0_u64)
+    def initialize(@underlying : IO, @id : UInt64 = 0_u64, @max_message_size : Int32 = DEFAULT_MAX_MESSAGE_SIZE)
       if qs = @underlying.as?(QUIC::Stream)
         @id = qs.id
       end
@@ -208,11 +257,15 @@ module WebTransport
     end
 
     # Receive the next QUIC VarInt length-prefixed message, or `nil` on clean EOF.
-    def receive : Bytes?
+    # Raises `StreamError` before allocating if the declared length exceeds `max_size`.
+    def receive(max_size : Int32 = @max_message_size) : Bytes?
       return nil if @closed
       length = read_varint_from_underlying(@underlying)
       return nil unless length
       return Bytes.empty if length == 0
+      if max_size < 0 || length > max_size.to_u64
+        raise StreamError.new("WebTransport message size #{length} exceeds maximum allowed size #{max_size}")
+      end
       read_exact_from_underlying(@underlying, length.to_i32)
     end
   end
@@ -226,11 +279,24 @@ module WebTransport
     getter readable : ReceiveStream
     getter writable : SendStream
 
-    def initialize(underlying : IO, id : UInt64 = 0_u64, send_order : Int64? = nil)
+    def initialize(
+      underlying : IO,
+      id : UInt64 = 0_u64,
+      send_order : Int64? = nil,
+      max_message_size : Int32 = ReceiveStream::DEFAULT_MAX_MESSAGE_SIZE,
+    )
       resolved_id = underlying.is_a?(QUIC::Stream) ? underlying.id : id
       @id = resolved_id
-      @readable = ReceiveStream.new(underlying, resolved_id)
+      @readable = ReceiveStream.new(underlying, resolved_id, max_message_size: max_message_size)
       @writable = SendStream.new(underlying, resolved_id, send_order: send_order)
+    end
+
+    def max_message_size : Int32
+      @readable.max_message_size
+    end
+
+    def max_message_size=(value : Int32)
+      @readable.max_message_size = value
     end
 
     def send_order : Int64?
@@ -283,8 +349,8 @@ module WebTransport
       @writable.send(message)
     end
 
-    def receive : Bytes?
-      @readable.receive
+    def receive(max_size : Int32 = @readable.max_message_size) : Bytes?
+      @readable.receive(max_size: max_size)
     end
   end
 
@@ -384,7 +450,7 @@ module WebTransport
       qs = @session.http3_session.connection.quic_session
       if qs.is_a?(QUIC::Session)
         raw = qs.max_datagram_size.to_i32
-        overhead = HTTP3::VarInt.encode(@session.id // 4_u64).size
+        overhead = HTTP3::VarInt.size(@session.id // 4_u64)
         Math.max(0, raw - overhead)
       else
         1200

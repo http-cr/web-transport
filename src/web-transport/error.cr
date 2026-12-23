@@ -1,4 +1,8 @@
+require "log"
+
 module WebTransport
+  Log = ::Log.for(self)
+
   # Base exception for all WebTransport errors.
   class Error < Exception
   end

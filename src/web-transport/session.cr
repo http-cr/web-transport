@@ -25,7 +25,7 @@ module WebTransport
   #
   # Aligns with the W3C `WebTransport` interface (`datagrams`, `create_bidirectional_stream`,
   # `create_unidirectional_stream`, `incoming_bidirectional_streams`, `incoming_unidirectional_streams`,
-  # `ready?`, `closed?`, `draining?`, `close`, `get_stats`) while embracing idiomatic Crystal blocks and `IO`.
+  # `ready?`, `closed?`, `draining?`, `close`, `stats`) while embracing idiomatic Crystal blocks and `IO`.
   class Session
     enum State
       Connecting
@@ -49,12 +49,13 @@ module WebTransport
 
     @stats : Stats
     @on_drain : Proc(Nil)?
-    @on_close : Proc(CloseInfo, Nil)?
+    @on_close_callbacks : Array(Proc(CloseInfo, Nil))
     @closed_channel : Channel(CloseInfo)
     @capsule_loop_started : Bool = false
 
     def initialize(@http3_session : HTTP3::WebTransportSession, @state : State = State::Connected)
       @stats = Stats.new
+      @on_close_callbacks = [] of Proc(CloseInfo, Nil)
       @incoming_bidirectional_streams = IncomingStreamReader(BidirectionalStream).new
       @incoming_unidirectional_streams = IncomingStreamReader(ReceiveStream).new
       @closed_channel = Channel(CloseInfo).new(1)
@@ -119,7 +120,7 @@ module WebTransport
     end
 
     # W3C `getStats()` — returns a snapshot of session stream & datagram statistics.
-    def get_stats : Stats
+    def stats : Stats
       @stats
     end
 
@@ -189,7 +190,8 @@ module WebTransport
       @close_info = info
       begin
         @http3_session.close(close_code, reason)
-      rescue
+      rescue ex
+        Log.debug(exception: ex) { "Error closing underlying HTTP/3 WebTransport session #{id}" }
       end
       finalize_closed(info)
     end
@@ -200,11 +202,12 @@ module WebTransport
       self
     end
 
-    # Callback invoked when the peer sends `CLOSE_WEBTRANSPORT_SESSION`.
+    # Callback invoked when the session closes (locally or via peer `CLOSE_WEBTRANSPORT_SESSION`).
     def on_close(&block : CloseInfo ->) : self
-      @on_close = block
       if info = @close_info
         spawn { block.call(info) }
+      else
+        @on_close_callbacks << block
       end
       self
     end
@@ -244,7 +247,8 @@ module WebTransport
           break if @state == State::Closed
           capsule = begin
             @http3_session.read_capsule
-          rescue
+          rescue ex
+            Log.debug(exception: ex) { "Error reading WebTransport capsule on session #{id}" }
             nil
           end
 
@@ -253,11 +257,11 @@ module WebTransport
             @state = State::Draining unless @state == State::Closed
             @on_drain.try(&.call)
           when HTTP3::Capsule::CloseWebTransportSessionCapsule
-            info = CloseInfo.new(capsule.error_code, capsule.error_message)
+            reason = truncate_close_reason(capsule.error_message)
+            info = CloseInfo.new(capsule.error_code, reason)
             @state = State::Closed
             @close_info = info
             finalize_closed(info)
-            @on_close.try(&.call(info))
             break
           when nil
             break if @http3_session.stream.quic_stream.finished_reading?
@@ -265,6 +269,18 @@ module WebTransport
           end
         end
       end
+    end
+
+    private def truncate_close_reason(reason : String) : String
+      return reason if reason.bytesize <= CloseInfo::MAX_REASON_BYTES
+
+      bytes = reason.to_slice
+      limit = CloseInfo::MAX_REASON_BYTES
+      # Back off any trailing UTF-8 continuation bytes so we don't split a codepoint
+      while limit > 0 && (bytes[limit] & 0xc0_u8) == 0x80_u8
+        limit -= 1
+      end
+      String.new(bytes[0, limit])
     end
 
     private def finalize_closed(info : CloseInfo) : Nil
@@ -275,6 +291,9 @@ module WebTransport
       rescue Channel::ClosedError
       end
       @closed_channel.close
+      callbacks = @on_close_callbacks.dup
+      @on_close_callbacks.clear
+      callbacks.each(&.call(info))
     end
 
     private def wire_stream_callbacks : Nil

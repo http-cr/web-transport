@@ -48,6 +48,7 @@ module WebTransport
 
     @http3_server : HTTP3::MultiSessionServer
     @on_session : Proc(ServerSession, Nil)?
+    @next_session_key : UInt64 = 0_u64
 
     def initialize(
       @host : String,
@@ -152,14 +153,19 @@ module WebTransport
         return
       end
 
-      @active_sessions[session.id] = session
+      session_key = (@next_session_key += 1_u64)
+      @active_sessions[session_key] = session
       session.on_close do |_info|
-        @active_sessions.delete(session.id)
+        @active_sessions.delete(session_key)
       end
 
       if handler = @on_session
         handler.call(session)
-        session.accept unless session.accepted? || session.rejected?
+        if session.rejected?
+          @active_sessions.delete(session_key)
+        elsif !session.accepted?
+          session.accept
+        end
       else
         session.accept
       end

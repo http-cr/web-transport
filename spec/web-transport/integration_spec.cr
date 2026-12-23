@@ -1,7 +1,12 @@
+require "file_utils"
 require "../spec_helper"
 
+private def wt_test_cert_dir : String
+  "/tmp/webtransport_spec_certs_#{Process.pid}"
+end
+
 private def wt_test_cert_and_key : {String, String}
-  dir = "/tmp/webtransport_spec_certs_#{Process.pid}"
+  dir = wt_test_cert_dir
   Dir.mkdir_p(dir)
   cert = File.join(dir, "server.crt")
   key = File.join(dir, "server.key")
@@ -37,6 +42,10 @@ private def start_test_server(
 end
 
 describe "WebTransport Client <-> Server integration (W3C API)" do
+  after_all do
+    FileUtils.rm_rf(wt_test_cert_dir)
+  end
+
   it "enforces Origin security policy and supports datagrams, bidi/uni streams, drain, and close" do
     policy = WebTransport::SecurityPolicy.new(
       allowed_origins: ["https://allowed.example"],
@@ -100,18 +109,17 @@ describe "WebTransport Client <-> Server integration (W3C API)" do
         origin: "https://allowed.example",
         verify_mode: OpenSSL::SSL::VerifyMode::NONE,
         timeout: 5.seconds
-      ) do |wt|
-        wt.ready?.should be_true
-        wt.datagrams.max_datagram_size.should be > 0
+      ) do |client|
+        client.ready?.should be_true
+        client.datagrams.max_datagram_size.should be > 0
 
         sleep 30.milliseconds
 
-        # 2a. Datagrams via `wt.datagrams`
-        wt.datagrams.write("ping-1")
-        dgram = wt.datagrams.read(timeout: 3.seconds)
-        dgram.should_not be_nil
-        String.new(dgram.not_nil!).should eq("dg:ping-1")
-        stats = wt.get_stats
+        # 2a. Datagrams via `client.datagrams`
+        client.datagrams.write("ping-1")
+        dgram = client.datagrams.read(timeout: 3.seconds)
+        dgram.should eq("dg:ping-1".to_slice)
+        stats = client.stats
         stats.datagrams.sent.should eq(1_u64)
         stats.datagrams.received.should eq(1_u64)
 
@@ -119,7 +127,7 @@ describe "WebTransport Client <-> Server integration (W3C API)" do
         results = Channel(String).new(4)
         4.times do |i|
           spawn do
-            s = wt.create_bidirectional_stream(send_order: i.to_i64)
+            s = client.create_bidirectional_stream(send_order: i.to_i64)
             s.send_order.should eq(i.to_i64)
             s.writable.send("msg-#{i}")
             s.writable.finish
@@ -132,7 +140,7 @@ describe "WebTransport Client <-> Server integration (W3C API)" do
         got.should eq(["echo:msg-0", "echo:msg-1", "echo:msg-2", "echo:msg-3"])
 
         # 2c. Client -> Server unidirectional stream
-        wt.create_unidirectional_stream do |uni|
+        client.create_unidirectional_stream do |uni|
           uni.send("from-client")
         end
         select
@@ -143,26 +151,29 @@ describe "WebTransport Client <-> Server integration (W3C API)" do
         end
 
         # 2d. Server -> Client unidirectional stream via `incoming_unidirectional_streams`
-        srv_uni = wt.incoming_unidirectional_streams.receive(timeout: 3.seconds)
-        srv_uni.should_not be_nil
-        String.new(srv_uni.not_nil!.receive.not_nil!).should eq("from-server")
+        srv_uni = client.incoming_unidirectional_streams.receive(timeout: 3.seconds)
+        if srv_uni
+          srv_uni.receive.should eq("from-server".to_slice)
+        else
+          fail "Timed out waiting for server->client uni stream"
+        end
 
         # 2e. DRAIN_WEBTRANSPORT_SESSION capsule from server
         drained = Channel(Bool).new(1)
-        wt.on_drain { drained.send(true) }
+        client.on_drain { drained.send(true) }
         server.drain_all
         select
         when ok = drained.receive
           ok.should be_true
-          wt.draining?.should be_true
+          client.draining?.should be_true
         when timeout(3.seconds)
           fail "Timed out waiting for DRAIN_WEBTRANSPORT_SESSION"
         end
 
-        # 2f. CLOSE_WEBTRANSPORT_SESSION capsule via `wt.close(close_code:, reason:)`
-        wt.close(close_code: 77_u32, reason: "done")
-        wt.closed?.should be_true
-        wt.close_info.should eq(WebTransport::CloseInfo.new(77_u32, "done"))
+        # 2f. CLOSE_WEBTRANSPORT_SESSION capsule via `client.close(close_code:, reason:)`
+        client.close(close_code: 77_u32, reason: "done")
+        client.closed?.should be_true
+        client.close_info.should eq(WebTransport::CloseInfo.new(77_u32, "done"))
         select
         when info = server_close_received.receive
           info.close_code.should eq(77_u32)
@@ -205,10 +216,57 @@ describe "WebTransport Client <-> Server integration (W3C API)" do
         b2.send("hi-b")
         b2.finish
 
-        String.new(b1.receive.not_nil!).should eq("/room-a:hi-a")
-        String.new(b2.receive.not_nil!).should eq("/room-b:hi-b")
+        b1.receive.should eq("/room-a:hi-a".to_slice)
+        b2.receive.should eq("/room-b:hi-b".to_slice)
         wt2.close
       end
+    ensure
+      server.stop
+    end
+  end
+
+  it "tracks multiple concurrent clients without session ID collision" do
+    accepted = Channel(UInt64).new(2)
+    closed = Channel(Bool).new(2)
+
+    server, port = start_test_server do |session|
+      session.accept
+      accepted.send(session.id)
+      session.on_close { |_info| closed.send(true) }
+    end
+
+    begin
+      client1 = WebTransport.new(
+        "https://127.0.0.1:#{port}/c1",
+        verify_mode: OpenSSL::SSL::VerifyMode::NONE,
+        timeout: 5.seconds
+      )
+      client2 = WebTransport.new(
+        "https://127.0.0.1:#{port}/c2",
+        verify_mode: OpenSSL::SSL::VerifyMode::NONE,
+        timeout: 5.seconds
+      )
+
+      begin
+        # Both independent connections assign QUIC stream ID 0 to their first CONNECT stream
+        id1 = accepted.receive
+        id2 = accepted.receive
+        id1.should eq(id2)
+        server.active_sessions.size.should eq(2)
+      ensure
+        client1.close
+        client2.close
+      end
+
+      2.times do
+        select
+        when closed.receive
+        when timeout(3.seconds)
+          fail "Timed out waiting for server sessions to close"
+        end
+      end
+
+      server.active_sessions.size.should eq(0)
     ensure
       server.stop
     end

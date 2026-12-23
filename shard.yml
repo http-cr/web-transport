@@ -1,5 +1,6 @@
 name: web-transport
 version: 0.1.0
+description: Complete WebTransport over HTTP/3 client and server shard for Crystal
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
@@ -10,6 +11,6 @@ license: MIT
 
 dependencies:
   http3:
-    path: ../http3
+    github: http-cr/http3
   quic:
-    path: ../quic
+    github: http-cr/quic
