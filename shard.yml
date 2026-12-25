@@ -1,11 +1,13 @@
 name: web-transport
 version: 1.0.0
-description: Complete WebTransport over HTTP/3 client and server shard for Crystal
+
+description: |
+  WebTransport over HTTP/3: servers for browsers and other clients, and a client.
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
-crystal: '>= 1.17.1'
+crystal: '>= 1.22.0'
 
 license: MIT
 

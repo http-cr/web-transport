@@ -1,11 +1,12 @@
+/bin/
 /docs/
 /lib/
-/bin/
+/review/
+/.claude/
 /.shards/
 *.dwarf
-.claude/
 .DS_Store
+__pycache__/
 
-# Libraries don't need dependency lock
-# Dependencies will be locked in applications that use them
+# Applications lock their dependencies; libraries do not.
 /shard.lock

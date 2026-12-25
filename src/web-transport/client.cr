@@ -1,305 +1,149 @@
-require "uri"
-require "http3"
-require "http3/client"
-require "./error"
-require "./options"
-require "./session"
-
 module WebTransport
-  # Browser-aligned `WebTransport` client (`new WebTransport(url, options)`).
-  #
-  # Inherits the full `WebTransport::Session` interface (`#datagrams`,
-  # `#create_bidirectional_stream`, `#create_unidirectional_stream`,
-  # `#incoming_bidirectional_streams`, `#incoming_unidirectional_streams`,
-  # `#ready?`, `#closed?`, `#draining?`, `#wait_closed`, `#close`, `#stats`).
+  # Connects to a server, for any number of sessions that share one connection.
   #
   # ```
-  # WebTransport::Client.new("https://localhost:4433/wt") do |client|
-  #   client.datagrams.write("hello")
-  #   client.create_bidirectional_stream do |stream|
-  #     stream.send("ping")
-  #     puts String.new(stream.receive.not_nil!)
-  #   end
-  # end
-  # ```
-  class Client < Session
-    # Parsed `https://` target `URI` for this WebTransport session.
-    getter url : URI
-
-    # Configuration `Options` used to establish this client session.
-    getter options : Options
-
-    @http3_client : HTTP3::Client
-    @owns_http3_client : Bool
-
-    # Connects to `url` with `options`, yields the `Client` to the block, and
-    # guarantees `#close` is called when the block exits.
-    #
-    # ```
-    # opts = WebTransport::Options.new(origin: "https://example.com")
-    # WebTransport::Client.new("https://localhost:4433/wt", opts) do |client|
-    #   client.datagrams.write("hello")
-    # end
-    # ```
-    def self.new(url : String | URI, options : Options = Options.new, &)
-      client = new(url, options)
-      begin
-        yield client
-      ensure
-        client.close
-      end
-    end
-
-    # Connects to `url` using keyword options, yields the `Client` to the block,
-    # and guarantees `#close` is called when the block exits.
-    #
-    # ```
-    # WebTransport::Client.new(
-    #   "https://localhost:4433/wt",
-    #   origin: "https://example.com",
-    #   timeout: 10.seconds,
-    # ) do |client|
-    #   client.datagrams.write("hello")
-    # end
-    # ```
-    def self.new(
-      url : String | URI,
-      *,
-      allow_pooling : Bool = false,
-      require_unreliable : Bool = false,
-      congestion_control : CongestionControl = CongestionControl::Default,
-      origin : String? = nil,
-      headers : HTTP::Headers? = nil,
-      verify_mode : OpenSSL::SSL::VerifyMode = OpenSSL::SSL::VerifyMode::PEER,
-      ssl_context : OpenSSL::SSL::Context::Client? = nil,
-      timeout : Time::Span = 30.seconds,
-      &
-    )
-      opts = Options.new(
-        allow_pooling: allow_pooling,
-        require_unreliable: require_unreliable,
-        congestion_control: congestion_control,
-        origin: origin,
-        headers: headers,
-        verify_mode: verify_mode,
-        ssl_context: ssl_context,
-        timeout: timeout
-      )
-      client = new(url, opts)
-      begin
-        yield client
-      ensure
-        client.close
-      end
-    end
-
-    # Connects a new WebTransport client session to `url` using `options`.
-    #
-    # Optionally reuses an existing `http3_client` connection (used internally by
-    # `#open_session` for pooled sessions). Raises `ArgumentError` if `url` does
-    # not use the `https` scheme or is missing a host, and `SessionError` if the
-    # Extended CONNECT handshake fails.
-    #
-    # ```
-    # client = WebTransport::Client.new("https://localhost:4433/wt")
-    # begin
-    #   client.datagrams.write("ping")
-    # ensure
-    #   client.close
-    # end
-    # ```
-    def initialize(
-      url : String | URI,
-      @options : Options = Options.new,
-      http3_client : HTTP3::Client? = nil,
-    )
-      @url = url.is_a?(URI) ? url : URI.parse(url)
-      unless @url.scheme == "https"
-        raise ArgumentError.new("WebTransport URL must use https scheme: #{url}")
-      end
-      host = @url.host.try(&.presence) || raise ArgumentError.new("WebTransport URL missing host: #{url}")
-      port = @url.port || 443
-
-      if existing = http3_client
-        @http3_client = existing
-        @owns_http3_client = false
-      else
-        @http3_client = HTTP3::Client.new(
-          host: host,
-          port: port,
-          tls: true,
-          verify_mode: @options.verify_mode,
-          ssl_context: @options.ssl_context,
-          timeout: @options.timeout
-        )
-        @owns_http3_client = true
-      end
-
-      req_headers = HTTP::Headers.new
-      if hdrs = @options.headers
-        hdrs.each do |name, values|
-          values.each { |v| req_headers.add(name.downcase, v) }
-        end
-      end
-      if origin = @options.origin
-        req_headers["origin"] = origin unless req_headers.has_key?("origin")
-      end
-
-      begin
-        h3_wt = @http3_client.connect_webtransport(@url.request_target, req_headers)
-      rescue ex : HTTP3::Exception
-        @http3_client.close if @owns_http3_client
-        raise SessionError.new(ex.message || "WebTransport CONNECT failed")
-      end
-
-      super(h3_wt, State::Connected)
-    end
-
-    # Opens an additional pooled WebTransport session sharing this client's underlying
-    # HTTP/3 connection (equivalent to `new WebTransport(url, { allowPooling: true })`
-    # to the same origin).
-    #
-    # Closing a pooled session does not close the shared HTTP/3 connection owned by
-    # the parent `Client`.
-    #
-    # ```
-    # WebTransport.new("https://localhost:4433/control") do |control|
-    #   media = control.open_session("/media")
-    #   media.datagrams.write("frame-1")
-    #   media.close
-    # end
-    # ```
-    def open_session(path : String, origin : String? = @options.origin, headers : HTTP::Headers? = nil) : Client
-      pooled_uri = URI.new(
-        scheme: @url.scheme,
-        host: @url.host,
-        port: @url.port,
-        path: path
-      )
-      pooled_opts = Options.new(
-        allow_pooling: true,
-        origin: origin,
-        headers: headers,
-        verify_mode: @options.verify_mode,
-        ssl_context: @options.ssl_context,
-        timeout: @options.timeout
-      )
-      Client.new(pooled_uri, pooled_opts, http3_client: @http3_client)
-    end
-
-    # Closes the WebTransport session with `close_code` and `reason` by sending a
-    # `CLOSE_WEBTRANSPORT_SESSION` capsule, and tears down the underlying HTTP/3
-    # client if owned by this instance.
-    #
-    # ```
-    # client.close(close_code: 0_u32, reason: "goodbye")
-    # ```
-    def close(close_code : UInt32 = 0_u32, reason : String = "") : Nil
-      was_closed = closed?
-      super(close_code: close_code, reason: reason)
-      if @owns_http3_client
-        # Allow the QUIC transport loop to flush the CLOSE_WEBTRANSPORT_SESSION capsule
-        # before sending CONNECTION_CLOSE and tearing down the underlying socket.
-        sleep 10.milliseconds unless was_closed
-        @http3_client.close
-      end
-    end
-  end
-
-  # Browser-aligned constructor: connects a `Client` to `url` with `options`.
-  #
-  # ```
-  # client = WebTransport.new("https://localhost:4433/wt")
-  # client.datagrams.write("hello")
+  # client = WebTransport::Client.new("https://localhost:4433")
+  # chat = client.connect("/chat")
+  # game = client.connect("/game", protocols: {"v2", "v1"})
   # client.close
   # ```
-  def self.new(url : String | URI, options : Options = Options.new) : Client
-    Client.new(url, options)
-  end
-
-  # Connects a `Client` to `url` with `options`, yields it to the block, and
-  # automatically closes the session when the block exits.
+  #
+  # For a single session, `WebTransport.connect` is simpler.
+  #
+  # Sessions that share a connection also share its limits: one whose application does
+  # not read can hold up the others.
+  #
+  # ### Which servers are trusted
+  #
+  # By default the certificate of the server has to be for the host, and issued by an
+  # authority that the system trusts. To trust another one, pass a TLS context, which
+  # must not be used for anything else.
+  #
+  # To trust particular certificates instead, whatever their name and issuer, pass their
+  # *certificate_hashes*. This is `serverCertificateHashes` of browsers: SHA-256 hashes of
+  # the DER encoding. As with browsers, the certificate must be valid now, for no more
+  # than two weeks in total, and have a key of ECDSA with P-256.
   #
   # ```
-  # opts = WebTransport::Options.new(timeout: 15.seconds)
-  # WebTransport.new("https://localhost:4433/wt", opts) do |client|
-  #   client.datagrams.write("hello")
-  # end
+  # hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".hexbytes
+  # client = WebTransport::Client.new("https://localhost:4433", certificate_hashes: {hash})
   # ```
-  def self.new(url : String | URI, options : Options = Options.new, &)
-    Client.new(url, options) { |client| yield client }
+  class Client
+    getter config : Config
+
+    @authority : String
+    @extension : Extension
+    @http3 : HTTP3::Client
+
+    # Only the host and port of *url* matter.
+    #
+    # Raises `ArgumentError` if *url* is not one of `https`, or has a fragment, or a hash
+    # has the wrong size.
+    def initialize(url : String | URI, tls : OpenSSL::SSL::Context::Client? = nil, *, certificate_hashes : Enumerable(Bytes) = [] of Bytes,
+                   config : Config = Config.new)
+      uri = Client.parse(url)
+      @config = config.dup
+      # It also limits how long to wait for a free stream.
+      @config.http3.header_timeout = Math.min(@config.http3.header_timeout, @config.connect_timeout)
+      @authority = uri.authority || ""
+      @extension = Extension.new(@config)
+      hashes = CertificateHashes.new(certificate_hashes)
+      verifier = ->(certificate : QUIC::Certificate) { hashes.trust?(certificate) } unless hashes.empty?
+      @http3 = HTTP3::Client.new(uri, tls || true, config: @config.http3, extensions: {@extension}, verify_certificate: verifier)
+      @http3.connect_timeout = @config.connect_timeout
+    end
+
+    # :nodoc:
+    def self.parse(url : String | URI) : URI
+      uri = url.is_a?(URI) ? url : URI.parse(url)
+      raise ArgumentError.new("Not an https URL: #{url}") unless uri.scheme == "https" && uri.host.presence
+      raise ArgumentError.new("URL with a fragment: #{url}") if uri.fragment
+      raise ArgumentError.new("URL with a user: #{url}") if uri.user || uri.password
+      uri
+    end
+
+    # Requests a session for *resource*, which is a path and maybe a query, and returns
+    # it when the server has accepted. Connects if there is no connection yet. The session
+    # has to be closed.
+    #
+    # *origin* is what a browser would send, and *headers* are any others. *protocols* are
+    # those of the application that the server can choose from, best first; see
+    # `Session#protocol`, which is nil if it did not.
+    #
+    # Raises `SessionRefused` if the server does not want the session, `Error` if it does
+    # not support WebTransport or allows no further session, `IO::TimeoutError` if it takes
+    # longer than `Config#connect_timeout`, `QUIC::CertificateError` if the server is not
+    # trusted, another `QUIC::ConnectionError` if there is no connection, and
+    # `Socket::Error` if the host has no address. All of them are `IO::Error`s.
+    def connect(resource : String = "/", *, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
+                protocols : Enumerable(String) = [] of String) : Session
+      request(resource, origin, headers, protocols, dedicated: false)
+    end
+
+    # If *dedicated*, the connection ends together with the session.
+    #
+    # :nodoc:
+    def request(resource, origin, headers, protocols, *, dedicated : Bool) : Session
+      deadline = Time.instant + config.connect_timeout
+      headers = headers.dup
+      headers["Origin"] = origin if origin
+      headers[ProtocolList::AVAILABLE] = ProtocolList.format(protocols) unless protocols.empty?
+      @http3.connection.extension(Extension::Handler).connect(@authority, resource, headers, protocols, deadline, dedicated)
+    end
+
+    # Same, but passes the session to the block, and closes it at the end.
+    def connect(resource : String = "/", *, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
+                protocols : Enumerable(String) = [] of String, & : Session -> T) : T forall T
+      session = connect(resource, origin: origin, headers: headers, protocols: protocols)
+      begin
+        yield session
+      ensure
+        session.close
+      end
+    end
+
+    # The sessions that are not over.
+    def sessions : Array(Session)
+      @extension.sessions
+    end
+
+    # Closes all sessions, and then the connection. The client can be used again after
+    # that.
+    def close : Nil
+      WaitGroup.wait do |group|
+        sessions.each { |session| group.spawn { session.close } }
+      end
+      @http3.close
+    end
   end
 
-  # Connects a `Client` to `url` using keyword options.
+  # Requests a session at *url*, on a connection of its own, which ends together with the
+  # session. The session has to be closed. See `Client.new` and `Client#connect` for the
+  # arguments and errors.
   #
   # ```
-  # client = WebTransport.new(
-  #   "https://localhost:4433/wt",
-  #   origin: "https://example.com",
-  #   congestion_control: WebTransport::CongestionControl::LowLatency,
-  # )
-  # client.close
+  # session = WebTransport.connect("https://localhost:4433/chat?room=1")
+  # session.close(code: 1_u32, reason: "bye")
   # ```
-  def self.new(
-    url : String | URI,
-    *,
-    allow_pooling : Bool = false,
-    require_unreliable : Bool = false,
-    congestion_control : CongestionControl = CongestionControl::Default,
-    origin : String? = nil,
-    headers : HTTP::Headers? = nil,
-    verify_mode : OpenSSL::SSL::VerifyMode = OpenSSL::SSL::VerifyMode::PEER,
-    ssl_context : OpenSSL::SSL::Context::Client? = nil,
-    timeout : Time::Span = 30.seconds,
-  ) : Client
-    opts = Options.new(
-      allow_pooling: allow_pooling,
-      require_unreliable: require_unreliable,
-      congestion_control: congestion_control,
-      origin: origin,
-      headers: headers,
-      verify_mode: verify_mode,
-      ssl_context: ssl_context,
-      timeout: timeout
-    )
-    Client.new(url, opts)
+  def self.connect(url : String | URI, tls : OpenSSL::SSL::Context::Client? = nil, *, certificate_hashes : Enumerable(Bytes) = [] of Bytes,
+                   config : Config = Config.new, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
+                   protocols : Enumerable(String) = [] of String) : Session
+    client = Client.new(url, tls, certificate_hashes: certificate_hashes, config: config)
+    client.request(Client.parse(url).request_target, origin, headers, protocols, dedicated: true)
+  rescue error
+    client.try(&.close)
+    raise error
   end
 
-  # Connects a `Client` to `url` using keyword options, yields it to the block,
-  # and automatically closes the session when the block exits.
-  #
-  # ```
-  # WebTransport.new(
-  #   "https://localhost:4433/wt",
-  #   origin: "https://example.com",
-  #   verify_mode: OpenSSL::SSL::VerifyMode::NONE,
-  # ) do |client|
-  #   client.datagrams.write("hello")
-  # end
-  # ```
-  def self.new(
-    url : String | URI,
-    *,
-    allow_pooling : Bool = false,
-    require_unreliable : Bool = false,
-    congestion_control : CongestionControl = CongestionControl::Default,
-    origin : String? = nil,
-    headers : HTTP::Headers? = nil,
-    verify_mode : OpenSSL::SSL::VerifyMode = OpenSSL::SSL::VerifyMode::PEER,
-    ssl_context : OpenSSL::SSL::Context::Client? = nil,
-    timeout : Time::Span = 30.seconds,
-    &
-  )
-    Client.new(
-      url,
-      allow_pooling: allow_pooling,
-      require_unreliable: require_unreliable,
-      congestion_control: congestion_control,
-      origin: origin,
-      headers: headers,
-      verify_mode: verify_mode,
-      ssl_context: ssl_context,
-      timeout: timeout
-    ) { |client| yield client }
+  # Same, but passes the session to the block, and closes it at the end.
+  def self.connect(url : String | URI, tls : OpenSSL::SSL::Context::Client? = nil, *, certificate_hashes : Enumerable(Bytes) = [] of Bytes,
+                   config : Config = Config.new, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
+                   protocols : Enumerable(String) = [] of String, & : Session -> T) : T forall T
+    session = connect(url, tls, certificate_hashes: certificate_hashes, config: config, origin: origin, headers: headers, protocols: protocols)
+    begin
+      yield session
+    ensure
+      session.close
+    end
   end
 end

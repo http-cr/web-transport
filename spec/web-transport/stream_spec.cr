@@ -1,294 +1,330 @@
 require "../spec_helper"
 
-private class TestIncomingStreamReader(T) < WebTransport::IncomingStreamReader(T)
-  def push_stream(stream : T) : Nil
-    push(stream)
-  end
-
-  def close_reader : Nil
-    close
-  end
-end
-
-describe WebTransport::BidirectionalStream do
-  it "supports standard Crystal IO read and write" do
-    mem = IO::Memory.new
-    stream = WebTransport::BidirectionalStream.new(mem, id: 4_u64)
-    stream.id.should eq(4_u64)
-    stream.print("hello world")
-    mem.rewind
-
-    buf = Bytes.new(32)
-    n = stream.read(buf)
-    String.new(buf[0, n]).should eq("hello world")
-  end
-
-  it "frames and deframes messages with 1-byte, 2-byte, and 4-byte QUIC VarInt lengths" do
-    mem = IO::Memory.new
-    stream = WebTransport::BidirectionalStream.new(mem)
-
-    stream.send("")
-    stream.send("short")
-    medium_msg = "x" * 300   # Exercises 2-byte VarInt length prefix (64..16_383)
-    large_msg = "y" * 16_384 # Exercises 4-byte VarInt length prefix (16_384..1_073_741_823)
-    stream.send(medium_msg)
-    stream.send(large_msg)
-
-    mem.rewind
-    stream.receive.should eq(Bytes.empty)
-    stream.receive.should eq("short".to_slice)
-    stream.receive.should eq(medium_msg.to_slice)
-    stream.receive.should eq(large_msg.to_slice)
-    stream.receive.should be_nil
-  end
-
-  it "encodes 4-byte VarInt header with 0x80 prefix and decodes 8-byte VarInt headers" do
-    mem = IO::Memory.new
-    send_stream = WebTransport::SendStream.new(mem)
-    payload = Bytes.new(16_384, 0x41_u8)
-    send_stream.send(payload)
-
-    raw = mem.to_slice
-    # 16_384 = 0x00004000 -> 4-byte QUIC VarInt: 0x80, 0x00, 0x40, 0x00
-    raw[0].should eq(0x80_u8)
-    raw[1].should eq(0x00_u8)
-    raw[2].should eq(0x40_u8)
-    raw[3].should eq(0x00_u8)
-    raw.size.should eq(4 + 16_384)
-
-    # Exercise 8-byte VarInt decoding path (0xc0 prefix) with a non-minimal 8-byte length = 5
-    mem8 = IO::Memory.new
-    mem8.write(Bytes[0xc0_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x05_u8])
-    mem8.write("hello".to_slice)
-    mem8.rewind
-
-    recv8 = WebTransport::ReceiveStream.new(mem8)
-    recv8.receive.should eq("hello".to_slice)
-    recv8.receive.should be_nil
-  end
-
-  it "raises IO::Error when writing after close, finish, or abort" do
-    stream = WebTransport::BidirectionalStream.new(IO::Memory.new)
-    stream.finish
-    stream.finished_writing?.should be_true
-    expect_raises(IO::Error) do
-      stream.write("nope".to_slice)
-    end
-
-    stream2 = WebTransport::BidirectionalStream.new(IO::Memory.new)
-    stream2.abort(9_u32)
-    stream2.closed?.should be_true
-    stream2.finished_writing?.should be_true
-    stream2.finished_reading?.should be_true
-    expect_raises(IO::Error) do
-      stream2.write("nope".to_slice)
+describe WebTransport::Stream do
+  {BIDI, UNI}.each do |kind|
+    it "carries data from either side in a #{kind.to_s.downcase} stream" do
+      with_session do |client, server|
+        { {client, server}, {server, client} }.each do |source, target|
+          near, far = stream_pair(source, target, kind)
+          near.id.should eq far.id
+          {near.kind, far.kind}.should eq({kind, kind})
+          {near.local?, far.local?}.should eq({true, false})
+          {near.session, far.session}.should eq({source, target})
+          {near.readable?, far.writable?}.should eq({kind.bidirectional?, kind.bidirectional?})
+          near << "one "
+          near << "two"
+          near.close_write
+          far.gets_to_end.should eq "one two"
+          if kind.bidirectional?
+            far << "three"
+            far.close
+            near.gets_to_end.should eq "three"
+          end
+          near.close
+          far.close
+        end
+      end
     end
   end
 
-  it "exposes send_order and max_message_size accessors" do
-    stream = WebTransport::BidirectionalStream.new(IO::Memory.new, send_order: 10_i64, max_message_size: 2048)
-    stream.send_order.should eq(10_i64)
-    stream.max_message_size.should eq(2048)
-
-    stream.send_order = -5_i64
-    stream.max_message_size = 4096
-    stream.send_order.should eq(-5_i64)
-    stream.max_message_size.should eq(4096)
-  end
-end
-
-describe WebTransport::UnidirectionalSendStream do
-  it "writes data and rejects reads" do
-    mem = IO::Memory.new
-    send_stream = WebTransport::UnidirectionalSendStream.new(mem, id: 2_u64)
-    send_stream.send("one-way")
-    send_stream.close
-    send_stream.closed?.should be_true
-
-    expect_raises(IO::Error) do
-      send_stream.read(Bytes.new(8))
-    end
-
-    mem.rewind
-    recv_stream = WebTransport::UnidirectionalReceiveStream.new(mem, id: 2_u64)
-    recv_stream.receive.should eq("one-way".to_slice)
-    recv_stream.receive.should be_nil
-
-    expect_raises(IO::Error) do
-      recv_stream.write("nope".to_slice)
+  it "is noticed by the peer before anything is written" do
+    with_session do |client, server|
+      stream = client.open_stream
+      accept(server).id.should eq stream.id
     end
   end
 
-  it "raises IO::Error on write after close or reset" do
-    s1 = WebTransport::SendStream.new(IO::Memory.new)
-    s1.close
-    expect_raises(IO::Error, /closed/) { s1.write("a".to_slice) }
-
-    s2 = WebTransport::SendStream.new(IO::Memory.new)
-    s2.reset(42_u32)
-    s2.closed?.should be_true
-    s2.finished_writing?.should be_true
-    expect_raises(IO::Error, /closed/) { s2.write("a".to_slice) }
-  end
-
-  it "rejects framed messages exceeding max_message_size before allocating" do
-    mem = IO::Memory.new
-    # Write a 62-bit QUIC VarInt declaring a huge 1 GiB payload with zero actual body bytes
-    HTTP3::VarInt.encode(mem, 1_073_741_824_u64)
-    mem.rewind
-
-    recv_stream = WebTransport::ReceiveStream.new(mem, max_message_size: 1024)
-    expect_raises(WebTransport::StreamError, /exceeds maximum allowed size/) do
-      recv_stream.receive
-    end
-
-    # Exact boundary succeeds while +1 byte fails
-    mem2 = IO::Memory.new
-    send_stream = WebTransport::SendStream.new(mem2)
-    send_stream.send("a" * 16)
-    send_stream.send("b" * 17)
-    mem2.rewind
-
-    bounded = WebTransport::ReceiveStream.new(mem2, max_message_size: 16)
-    bounded.receive.should eq(("a" * 16).to_slice)
-    expect_raises(WebTransport::StreamError, /exceeds maximum allowed size/) do
-      bounded.receive
+  it "delivers everything in order" do
+    with_session do |client, server|
+      { {client, server}, {server, client} }.each_with_index do |(source, target), index|
+        near, far = stream_pair(source, target)
+        data = random_bytes(5_000_000, index)
+        spawn echo(far)
+        spawn do
+          near.write(data)
+          near.close_write
+        end
+        reply = near.getb_to_end
+        reply.size.should eq data.size
+        reply.should eq data
+      end
     end
   end
 
-  it "raises IO::EOFError on truncated VarInt or truncated framed payload" do
-    # Truncated 2-byte VarInt (only 1 byte present)
-    trunc_varint = IO::Memory.new(Bytes[0x40_u8])
-    expect_raises(IO::EOFError) do
-      WebTransport::ReceiveStream.new(trunc_varint).receive
+  it "makes room for more by ending" do
+    server_config = config do |config|
+      config.http3.quic.max_streams_bidi = 5
+      config.http3.quic.max_streams_uni = 5
     end
-
-    # Truncated 4-byte VarInt (only 2 bytes present)
-    trunc_varint4 = IO::Memory.new(Bytes[0x80_u8, 0x00_u8])
-    expect_raises(IO::EOFError) do
-      WebTransport::ReceiveStream.new(trunc_varint4).receive
-    end
-
-    # Truncated 8-byte VarInt (only 3 bytes present)
-    trunc_varint8 = IO::Memory.new(Bytes[0xc0_u8, 0x00_u8, 0x00_u8])
-    expect_raises(IO::EOFError) do
-      WebTransport::ReceiveStream.new(trunc_varint8).receive
-    end
-
-    # Declared 10-byte payload with only 3 bytes available
-    trunc_body = IO::Memory.new
-    trunc_body.write_byte(10_u8)
-    trunc_body.write("abc".to_slice)
-    trunc_body.rewind
-    expect_raises(IO::EOFError) do
-      WebTransport::ReceiveStream.new(trunc_body).receive
+    with_session(server_config) do |client, server|
+      300.times do |index|
+        kind = index.even? ? BIDI : UNI
+        near, far = stream_pair(client, server, kind)
+        near << index
+        near.close
+        far.gets_to_end.should eq index.to_s
+        far.close
+      end
+      client.stats.streams_opened.should eq 300
     end
   end
 
-  it "returns 0 / nil on ReceiveStream after close, cancel, or stop_sending" do
-    mem = IO::Memory.new("hello")
-    r1 = WebTransport::ReceiveStream.new(mem)
-    r1.close
-    r1.closed?.should be_true
-    r1.finished_reading?.should be_true
-    r1.read(Bytes.new(8)).should eq(0)
-    r1.receive.should be_nil
-
-    r2 = WebTransport::ReceiveStream.new(IO::Memory.new("world"))
-    r2.cancel(7_u32)
-    r2.closed?.should be_true
-    r2.read(Bytes.new(8)).should eq(0)
-
-    r3 = WebTransport::ReceiveStream.new(IO::Memory.new("again"))
-    r3.stop_sending(8_u32)
-    r3.closed?.should be_true
-  end
-end
-
-describe WebTransport::IncomingStreamReader do
-  it "pushes and receives streams in FIFO order and returns nil after close" do
-    reader = TestIncomingStreamReader(WebTransport::ReceiveStream).new
-    s1 = WebTransport::ReceiveStream.new(IO::Memory.new, id: 1_u64)
-    s2 = WebTransport::ReceiveStream.new(IO::Memory.new, id: 2_u64)
-
-    reader.push_stream(s1)
-    reader.push_stream(s2)
-
-    reader.receive.try(&.id).should eq(1_u64)
-    reader.receive.try(&.id).should eq(2_u64)
-
-    reader.close_reader
-    reader.receive.should be_nil
-    # Pushing after close is safely ignored
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 3_u64))
-    reader.receive.should be_nil
+  it "works many times at once" do
+    with_server(echo_handler) do |port|
+      WebTransport.connect("https://127.0.0.1:#{port}/", Fixtures.client_context, config: config) do |session|
+        results = Channel(Bool).new(250)
+        250.times do |index|
+          spawn do
+            data = random_bytes(1000 + index, index)
+            results.send(session.open_stream do |stream|
+              stream.write(data)
+              stream.close_write
+              stream.getb_to_end == data
+            end)
+          rescue
+            results.send(false)
+          end
+        end
+        250.times { receive(results).should be_true }
+      end
+    end
   end
 
-  it "supports receive(timeout:) returning nil on timeout and stream when available" do
-    reader = TestIncomingStreamReader(WebTransport::ReceiveStream).new
-    reader.receive(timeout: 15.milliseconds).should be_nil
-
-    s = WebTransport::ReceiveStream.new(IO::Memory.new, id: 10_u64)
-    reader.push_stream(s)
-    got = reader.receive(timeout: 100.milliseconds)
-    got.try(&.id).should eq(10_u64)
-  end
-
-  it "iterates over streams with #each until closed" do
-    reader = TestIncomingStreamReader(WebTransport::ReceiveStream).new
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 1_u64))
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 2_u64))
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 3_u64))
-    reader.close_reader
-
-    ids = [] of UInt64
-    reader.each { |stream| ids << stream.id }
-    ids.should eq([1_u64, 2_u64, 3_u64])
-  end
-
-  it "dispatches both buffered and subsequently pushed streams via #on_stream" do
-    reader = TestIncomingStreamReader(WebTransport::ReceiveStream).new
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 100_u64))
-
-    received = Channel(UInt64).new(2)
-    reader.on_stream do |stream|
-      received.send(stream.id)
+  describe "#reset" do
+    it "gives the code to the peer that reads, and does not affect the other direction" do
+      with_session do |client, server|
+        { {client, server}, {server, client} }.each do |source, target|
+          near, far = stream_pair(source, target)
+          near << "x"
+          far.read_char.should eq 'x'
+          near.reset(4_294_967_295_u32)
+          error = expect_raises(WebTransport::StreamReset) { far.gets_to_end }
+          error.code.should eq 4_294_967_295_u32
+          error.http3_code.should eq 0x52e5ac983162
+          far << "still open"
+          far.close_write
+          near.gets_to_end.should eq "still open"
+          expect_raises(IO::Error) { near.write(Bytes[1]) }
+        end
+      end
     end
 
-    reader.push_stream(WebTransport::ReceiveStream.new(IO::Memory.new, id: 200_u64))
-
-    ids = [received.receive, received.receive].sort
-    ids.should eq([100_u64, 200_u64])
-    reader.close_reader
+    it "uses the code 0 by default" do
+      with_session do |client, server|
+        near, far = stream_pair(client, server, UNI)
+        near.reset
+        expect_raises(WebTransport::StreamReset) { far.gets_to_end }.code.should eq 0
+      end
+    end
   end
-end
 
-describe WebTransport::DatagramDuplexStream do
-  it "exposes default watermarks, max ages, and max_datagram_size" do
-    h3_wt, _quic_session, _quic_stream = build_mock_h3_wt_session
-    session = WebTransport::Session.new(h3_wt, WebTransport::Session::State::Connected)
-    dg = session.datagrams
+  describe "#stop_sending" do
+    it "gives the code to the peer that writes, and does not affect the other direction" do
+      with_session do |client, server|
+        { {client, server}, {server, client} }.each do |source, target|
+          near, far = stream_pair(source, target)
+          near.stop_sending(42_u32)
+          error = expect_raises(WebTransport::StopSending) { loop { far.write(Bytes.new(10_000)) } }
+          error.code.should eq 42
+          near << "still open"
+          near.close_write
+          far.gets_to_end.should eq "still open"
+        end
+      end
+    end
+  end
 
-    dg.incoming_max_age.should be_nil
-    dg.outgoing_max_age.should be_nil
-    dg.incoming_high_water_mark.should eq(64)
-    dg.outgoing_high_water_mark.should eq(64)
-    # Non-QUIC::Session fallback returns 1200 bytes
-    dg.max_datagram_size.should eq(1200)
+  it "tells codes that are not from an application" do
+    with_server(handler do |request|
+      session = request.accept
+      stream = accept(session)
+      stream.read_char
+      stream << '!'
+      error = expect_raises(WebTransport::StreamReset) { stream.gets_to_end }
+      stream << "#{error.code.inspect} #{error.http3_code}"
+      stream.close
+      session.wait_closed
+    end) do |port|
+      Raw::Client.open(port) do |client|
+        client.connect
+        stream = client.stream(0)
+        stream.write(Bytes[1])
+        stream.read_timeout = LIMIT
+        stream.read_char.should eq '!'
+        stream.reset(0x10c)
+        stream.gets_to_end.should eq "nil 268"
+      end
+    end
+  end
 
-    dg.incoming_max_age = 5.seconds
-    dg.outgoing_max_age = 2.seconds
-    dg.incoming_high_water_mark = 128
-    dg.outgoing_high_water_mark = 32
+  describe "#close" do
+    it "delivers what was written, and stops the peer" do
+      with_session do |client, server|
+        near, far = stream_pair(client, server)
+        data = random_bytes(500_000)
+        near.write(data)
+        near.close
+        near.close
+        near.closed?.should be_true
+        far.getb_to_end.should eq data
+        expect_raises(WebTransport::StopSending) { loop { far.write(Bytes.new(10_000)) } }.code.should eq 0
+      end
+    end
+  end
 
-    dg.incoming_max_age.should eq(5.seconds)
-    dg.outgoing_max_age.should eq(2.seconds)
-    dg.incoming_high_water_mark.should eq(128)
-    dg.outgoing_high_water_mark.should eq(32)
+  it "resets the stream if the block of open_stream raises" do
+    with_session do |client, server|
+      far = nil
+      expect_raises(ArgumentError, "oops") do
+        client.open_stream(error_code: 5_u32) do |stream|
+          stream << "x"
+          far = accept(server).tap(&.read_char)
+          raise ArgumentError.new("oops")
+        end
+      end
+      expect_raises(WebTransport::StreamReset) { far.try(&.gets_to_end) }.code.should eq 5
+      stream = client.open_stream { |open| open }
+      stream.closed?.should be_true
+      accept(server).gets_to_end.should eq ""
+    end
+  end
 
-    dg.read_nonblock.should be_nil
-    dg.read(timeout: 10.milliseconds).should be_nil
+  it "makes the writer wait for a reader" do
+    server_config = config do |config|
+      config.http3.quic.stream_window = 50_000
+      config.http3.quic.max_stream_window = 50_000
+    end
+    client_config = config(&.http3.quic.send_buffer_size=(50_000))
+    with_session(server_config, client_config) do |client, server|
+      near, far = stream_pair(client, server)
+      near.write_timeout = 50.milliseconds
+      written = 0
+      expect_raises(IO::TimeoutError) do
+        loop do
+          near.write(Bytes.new(1000))
+          written += 1000
+        end
+      end
+      written.should be <= 101_000
+      near.write_timeout = LIMIT
+      far.skip(written)
+      near.write(Bytes.new(10_000))
+    end
+  end
 
-    session.close
+  it "times out while reading" do
+    with_session do |client, _|
+      stream = client.open_stream
+      stream.read_timeout.should be_nil
+      stream.read_timeout = 5.milliseconds
+      stream.read_timeout.should eq 5.milliseconds
+      expect_raises(IO::TimeoutError) { stream.read_byte }
+      expect_raises(IO::TimeoutError) { stream.peek }
+      client.closed?.should be_false
+    end
+  end
+
+  it "can be peeked into" do
+    with_session do |client, server|
+      near, far = stream_pair(client, server)
+      near << "line 1\nline 2"
+      near.close_write
+      far.peek.first.should eq 'l'.ord
+      far.gets.should eq "line 1"
+      far.gets.should eq "line 2"
+      far.peek.should be_empty
+      far.gets.should be_nil
+    end
+  end
+
+  it "is sent according to its priority" do
+    # Until this side may send, everything has to wait.
+    server_config = config do |config|
+      config.http3.quic.connection_window = 20_000
+      config.http3.quic.max_connection_window = 20_000
+      config.http3.quic.stream_window = 20_000
+      config.http3.quic.max_stream_window = 20_000
+    end
+    with_session(server_config) do |client, server|
+      blocker, far = stream_pair(client, server)
+      pairs = {6, 1, 4}.map { |urgency| {urgency, stream_pair(client, server)} }
+      blocker.write(Bytes.new(100_000))
+      streams = pairs.map do |urgency, (near, other)|
+        near.priority = WebTransport::Priority.new(urgency)
+        near.priority.urgency.should eq urgency
+        near.write(Bytes.new(100_000))
+        near.close_write
+        {urgency, other}
+      end
+      order = Channel(Int32).new(3)
+      streams.each do |urgency, other|
+        spawn do
+          other.skip_to_end
+          order.send(urgency)
+        end
+      end
+      blocker.close_write
+      far.skip_to_end
+      Array.new(3) { receive(order) }.should eq [1, 4, 6]
+    end
+  end
+
+  describe "Session#open_stream" do
+    it "waits until the peer allows another stream" do
+      with_session(config(&.http3.quic.max_streams_uni=(4))) do |client, server|
+        # HTTP/3 itself uses three.
+        near, far = stream_pair(client, server, UNI)
+        expect_raises(IO::TimeoutError) { client.open_stream(UNI, timeout: 5.milliseconds) }
+        opened = in_fiber { client.open_stream(UNI) }
+        near.close
+        far.gets_to_end
+        far.close
+        receive(opened).should be_a WebTransport::Stream
+      end
+    end
+
+    it "gives up when the session ends, although the connection does not" do
+      with_server(idle_handler, config(&.http3.quic.max_streams_uni=(3))) do |port, server|
+        client = new_client(port)
+        session = client.connect
+        other = client.connect
+        opened = in_fiber { session.open_stream(UNI) }
+        Fiber.yield
+        server.sessions.find!(&.id.==(session.id)).close(8_u32)
+        receive(opened).should(be_a(WebTransport::SessionClosed)).info.code.should eq 8
+        other.closed?.should be_false
+        client.close
+      end
+      expect_no_fibers
+    end
+  end
+
+  it "waits in the peer until it is accepted" do
+    with_session do |client, server|
+      10.times { |index| client.open_stream(UNI, &.<<(index)) }
+      Array.new(10) { accept(server, UNI).gets_to_end }.should eq Array.new(10, &.to_s)
+    end
+  end
+
+  it "does not keep others from being accepted if the peer has given it up" do
+    with_server(idle_handler, config(&.http3.quic.max_streams_uni=(4))) do |port, server|
+      Raw::Client.open(port) do |client|
+        client.connect
+        session = server.sessions.first
+        100.times do |index|
+          stream = client.stream(0, UNI, "x")
+          eventually { session.stats.streams_received == index + 1 }
+          stream.reset(WebTransport::ErrorCode.to_http3(1_u32))
+        end
+        client.stream(0, UNI, "wanted").close
+        received = [] of String
+        until received.last? == "wanted"
+          stream = accept(session, UNI)
+          received << stream.gets_to_end rescue received << "reset"
+          stream.close
+        end
+        received.size.should be <= 5
+      end
+    end
   end
 end

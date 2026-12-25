@@ -1,482 +1,505 @@
-require "http3"
-require "./error"
-require "./close_info"
-require "./stats"
-require "./streams/helpers"
-require "./streams/send_stream"
-require "./streams/receive_stream"
-require "./streams/bidirectional_stream"
-require "./streams/incoming_stream_reader"
-require "./datagram_duplex_stream"
-
 module WebTransport
-  # Base WebTransport session shared by both `Client` and `ServerSession`.
-  #
-  # Aligns with the W3C `WebTransport` interface (`#datagrams`,
-  # `#create_bidirectional_stream`, `#create_unidirectional_stream`,
-  # `#incoming_bidirectional_streams`, `#incoming_unidirectional_streams`,
-  # `#ready?`, `#closed?`, `#draining?`, `#wait_closed`, `#close`, `#stats`)
-  # while embracing idiomatic Crystal blocks and `IO`.
+  # A WebTransport session, from either side. From `Request#accept`, or
+  # `Client#connect`.
   #
   # ```
-  # session.on_drain do
-  #   puts "Peer requested graceful drain"
-  # end
-  #
-  # session.create_bidirectional_stream do |stream|
-  #   stream.send("hello")
-  #   if reply = stream.receive
-  #     puts String.new(reply)
-  #   end
+  # WebTransport.connect("https://localhost:4433/") do |session|
+  #   session.send_datagram("ping".to_slice)
+  #   session.receive_datagram(timeout: 5.seconds) # => "ping".to_slice
   # end
   # ```
+  #
+  # Nothing that the peer does before the application looks is missed: streams wait for
+  # `#accept_stream`, and datagrams for `#receive_datagram`, although only a limited
+  # number.
+  #
+  # When the session is over, for whatever reason, all fibers waiting for something of
+  # it wake up: `#accept_stream` and `#receive_datagram` return nil, and everything
+  # else raises `SessionClosed`, whose `SessionClosed#info` is `#close_info`.
+  #
+  # **Closing a session ends its streams at once**, on both sides, and what the other
+  # application has not read is lost, even if it has arrived. So when it matters, let
+  # the last word be an answer of the peer, and close after that.
   class Session
-    # Lifecycle state of a WebTransport `Session`.
-    #
-    # ```
-    # case session.state
-    # when WebTransport::Session::State::Connected
-    #   puts "Session is active"
-    # when WebTransport::Session::State::Draining
-    #   puts "Session is draining"
-    # when WebTransport::Session::State::Closed
-    #   puts "Session is closed"
-    # end
-    # ```
-    enum State
-      # Handshake is in progress and the session has not yet been accepted.
-      Connecting
+    private CLOSE_SESSION = 0x2843_u64
+    private DRAIN_SESSION = 0x78ae_u64
+    private CAPSULES      = {HTTP3::Capsule::DATAGRAM, CLOSE_SESSION, DRAIN_SESSION}
 
-      # Session is open and ready for streams and datagrams.
-      Connected
-
-      # Peer or local endpoint initiated a graceful drain (`DRAIN_WEBTRANSPORT_SESSION`).
-      Draining
-
-      # Session has been closed and can no longer open streams or send datagrams.
-      Closed
-    end
+    # What the server has selected of the application protocols that the client
+    # offers. Nil if it did not.
+    getter protocol : String?
 
     # :nodoc:
-    getter http3_session : HTTP3::WebTransportSession
+    getter config : Config
 
-    # Current lifecycle `State` of the session.
-    getter state : State
+    # Guards the streams and the close info, and is never held while waiting.
+    @mutex = Sync::Mutex.new
+    @streams = {} of Int64 => Stream
+    @close_info : CloseInfo?
+    # Closed as soon as there is close info.
+    @over = Channel(Nil).new
+    # Closed when the peer was told, and nothing is left to do.
+    @done = Channel(Nil).new
+    @draining = Channel(Nil).new
+    @incoming : {bidirectional: Channel(Stream), unidirectional: Channel(Stream)}
+    # Lets only one fiber at a time add streams to it.
+    @delivery_mutex = Sync::Mutex.new
+    @datagrams : DatagramQueue
 
-    # `CloseInfo` recorded when the session closed, or `nil` while still open.
-    getter close_info : CloseInfo?
+    @streams_opened = Atomic(UInt64).new(0)
+    @streams_received = Atomic(UInt64).new(0)
+    @datagrams_sent = Atomic(UInt64).new(0)
 
-    # Reader for peer-initiated bidirectional streams (W3C `incomingBidirectionalStreams`).
-    getter incoming_bidirectional_streams : IncomingStreamReader(BidirectionalStream)
-
-    # Reader for peer-initiated unidirectional receive streams (W3C `incomingUnidirectionalStreams`).
-    getter incoming_unidirectional_streams : IncomingStreamReader(ReceiveStream)
-
-    # Unreliable datagram duplex stream (W3C `datagrams` / `WebTransportDatagramDuplexStream`).
-    getter datagrams : DatagramDuplexStream
-
-    @stats : Stats
-    @on_drain : Proc(Nil)?
-    @on_close_callbacks : Array(Proc(CloseInfo, Nil))
-    @closed_channel : Channel(CloseInfo)
-    @capsule_loop_started : Bool = false
-
-    # Creates a new `Session` wrapping `http3_session` in the given initial `state`.
+    # *on_done* is called when the session has ended.
     #
-    # Normally constructed via `Client.new` or `ServerSession.new`.
-    #
-    # ```
-    # session = WebTransport::Session.new(http3_wt_session)
-    # session.ready? # => true
-    # ```
-    def initialize(@http3_session : HTTP3::WebTransportSession, @state : State = State::Connected)
-      @stats = Stats.new
-      @on_close_callbacks = [] of Proc(CloseInfo, Nil)
-      @incoming_bidirectional_streams = IncomingStreamReader(BidirectionalStream).new
-      @incoming_unidirectional_streams = IncomingStreamReader(ReceiveStream).new
-      @closed_channel = Channel(CloseInfo).new(1)
-      @datagrams = uninitialized DatagramDuplexStream
-      @datagrams = DatagramDuplexStream.new(self)
-
-      wire_stream_callbacks
-      start_capsule_loop if @state == State::Connected
+    # :nodoc:
+    def initialize(@connection : HTTP3::Connection, @tunnel : HTTP3::Tunnel, @config, &@on_done : Session ->)
+      quic = @config.http3.quic
+      @incoming = {
+        bidirectional:  Channel(Stream).new(Math.max(quic.max_streams_bidi, 1)),
+        unidirectional: Channel(Stream).new(Math.max(quic.max_streams_uni, 1)),
+      }
+      @datagrams = DatagramQueue.new(@config.datagram_queue, @config.datagram_max_age)
+      # Only capsules are written to it, which are few, small and urgent.
+      @tunnel.write_timeout = @config.close_timeout
+      @tunnel.priority = HTTP3::Priority.new(0, incremental: true)
     end
 
-    # Returns the QUIC stream ID of the Extended CONNECT stream (the WebTransport Session ID).
+    # Handles what the peer does until the session is over.
     #
-    # ```
-    # puts "Session ID: #{session.id}"
-    # ```
+    # :nodoc:
+    def start(@protocol : String?) : Nil
+      spawn(name: "WebTransport datagrams") { receive_datagrams }
+      spawn(name: "WebTransport session") { receive_capsules }
+    end
+
+    # The ID, which is unique among the sessions of the connection, and the same for
+    # both sides.
     def id : UInt64
-      @http3_session.session_id
+      @tunnel.id
     end
 
-    # Returns the HTTP request target path from the Extended CONNECT handshake.
-    #
-    # ```
-    # puts "Connected to path: #{session.path}"
-    # ```
-    def path : String
-      @http3_session.path
+    # Whether this is the side of the server.
+    def server? : Bool
+      @connection.server?
     end
 
-    # Returns the HTTP headers from the Extended CONNECT handshake request.
-    #
-    # ```
-    # auth = session.headers["authorization"]?
-    # ```
-    def headers : HTTP::Headers
-      @http3_session.request_headers
+    # The address of the peer. It can change at any time.
+    def remote_address : Socket::IPAddress
+      @connection.session.remote_address
     end
 
-    # Returns the `Origin` header from the Extended CONNECT request, or `nil` if absent.
-    #
-    # ```
-    # puts "Origin: #{session.origin}"
-    # ```
-    def origin : String?
-      @http3_session.request_headers["origin"]?
-    end
+    # Streams
 
-    # Returns `true` if the session is in `State::Connected` (W3C `ready` state).
+    # Opens a stream. The peer notices at once. Waits while it does not allow another
+    # one.
     #
-    # ```
-    # if session.ready?
-    #   session.datagrams.write("hello")
-    # end
-    # ```
-    def ready? : Bool
-      @state == State::Connected
-    end
-
-    # Alias for `#ready?`. Returns `true` when the session is connected.
-    #
-    # ```
-    # puts "Connected!" if session.connected?
-    # ```
-    def connected? : Bool
-      ready?
-    end
-
-    # Returns `true` if the session is in `State::Draining` (W3C `draining` state).
-    #
-    # ```
-    # if session.draining?
-    #   puts "Stop opening new streams; session is draining"
-    # end
-    # ```
-    def draining? : Bool
-      @state == State::Draining
-    end
-
-    # Returns `true` if the session is in `State::Closed` (W3C `closed` state).
-    #
-    # ```
-    # break if session.closed?
-    # ```
-    def closed? : Bool
-      @state == State::Closed
-    end
-
-    # Blocks until the session closes and returns its `CloseInfo` (W3C `await wt.closed`),
-    # or returns `nil` if `timeout` elapses first.
-    #
-    # ```
-    # if info = session.wait_closed(timeout: 10.seconds)
-    #   puts "Closed with code #{info.close_code}: #{info.reason}"
-    # end
-    # ```
-    def wait_closed(timeout : Time::Span? = nil) : CloseInfo?
-      if info = @close_info
-        return info
+    # Raises `SessionClosed` if the session is over, and `IO::TimeoutError` if there is
+    # no stream within *timeout*.
+    def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream
+      check_open
+      quic = begin
+        @connection.session.open_stream?(kind) || wait_for_stream(kind, timeout)
+      rescue QUIC::ConnectionError
+        raise SessionClosed.new(wait_closed)
       end
-      if timeout
-        select
-        when info = @closed_channel.receive?
-          info || @close_info
-        when timeout(timeout)
-          nil
+      stream = Stream.new(self, quic)
+      unless register(stream)
+        stream.close
+        raise SessionClosed.new(wait_closed)
+      end
+      @streams_opened.add(1)
+      header = IO::Memory.new(16)
+      HTTP3::Varint.write(header, kind.bidirectional? ? Extension::FRAME_TYPE : Extension::STREAM_TYPE)
+      HTTP3::Varint.write(header, id)
+      stream.write(header.to_slice)
+      stream
+    end
+
+    # Opens a stream like `#open_stream`, passes it to the block, and closes it at the
+    # end. If the block raises, the stream is reset, with *error_code*.
+    def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil, error_code : UInt32 = 0_u32, & : Stream -> T) : T forall T
+      stream = open_stream(kind, timeout: timeout)
+      begin
+        yield stream
+      rescue ex
+        stream.reset(error_code)
+        raise ex
+      ensure
+        stream.close
+      end
+    end
+
+    # Waits in another fiber, because the session can end before the connection.
+    private def wait_for_stream(kind, timeout) : QUIC::Stream
+      result = Channel(QUIC::Stream | Exception).new
+      spawn(name: "WebTransport open") do
+        stream = begin
+          @connection.session.open_stream(kind, timeout: timeout)
+        rescue error : IO::Error
+          error
         end
-      else
-        @closed_channel.receive? || @close_info
+        begin
+          result.send(stream)
+        rescue Channel::ClosedError
+          stream.close if stream.is_a?(QUIC::Stream)
+        end
+      end
+      select
+      when stream = result.receive
+        stream.is_a?(Exception) ? raise stream : stream
+      when @over.receive?
+        result.close
+        raise SessionClosed.new(wait_closed)
       end
     end
 
-    # Returns a snapshot of session stream and datagram statistics (W3C `getStats()`).
+    # Waits until the peer opens a stream of this *kind*, and returns it. Returns nil
+    # when the session is over.
+    #
+    # Streams that are not accepted make the peer wait when it has as many open as it
+    # may. Those that it has reset do not count for that, and some of them may never be
+    # returned.
+    #
+    # Raises `IO::TimeoutError` if nothing happens within *timeout*.
     #
     # ```
-    # stats = session.stats
-    # puts "Opened #{stats.bidi_streams_opened} bidi streams, sent #{stats.datagrams.sent} datagrams"
-    # ```
-    def stats : Stats
-      @stats
-    end
-
-    # Opens a new bidirectional stream (W3C `createBidirectionalStream(options)`).
-    #
-    # Raises `SessionError` if the session is not connected or draining.
-    #
-    # ```
-    # opts = WebTransport::SendStreamOptions.new(send_order: 10_i64)
-    # stream = session.create_bidirectional_stream(opts)
-    # stream.send("request")
-    # stream.finish
-    # ```
-    def create_bidirectional_stream(options : SendStreamOptions = SendStreamOptions.new) : BidirectionalStream
-      ensure_open_for_streams!
-      qs = @http3_session.open_bidi_stream
-      @stats.bidi_streams_opened += 1
-      BidirectionalStream.new(qs, send_order: options.send_order)
-    end
-
-    # Opens a new bidirectional stream with a keyword `send_order` priority hint.
-    #
-    # ```
-    # stream = session.create_bidirectional_stream(send_order: 100_i64)
-    # stream.send("high-priority")
-    # stream.finish
-    # ```
-    def create_bidirectional_stream(*, send_order : Int64?) : BidirectionalStream
-      create_bidirectional_stream(SendStreamOptions.new(send_order: send_order))
-    end
-
-    # Opens a new bidirectional stream, yields it to the block, and automatically
-    # half-closes the write side (`BidirectionalStream#finish`) when the block exits.
-    #
-    # ```
-    # session.create_bidirectional_stream do |stream|
-    #   stream.send("ping")
-    #   if reply = stream.receive
-    #     puts String.new(reply)
+    # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
+    #   session = request.accept
+    #   while stream = session.accept_stream(:unidirectional)
+    #     puts stream.gets_to_end
+    #     stream.close
     #   end
     # end
     # ```
-    def create_bidirectional_stream(options : SendStreamOptions = SendStreamOptions.new, & : BidirectionalStream ->)
-      stream = create_bidirectional_stream(options)
-      begin
-        yield stream
-      ensure
-        stream.finish unless stream.finished_writing?
+    def accept_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream?
+      queue = incoming(kind)
+      stream = if timeout
+                 select
+                 when accepted = queue.receive?
+                   accepted
+                 when timeout(timeout)
+                   raise IO::TimeoutError.new("The peer opened no stream")
+                 end
+               else
+                 queue.receive?
+               end
+      # The others were closed.
+      stream unless closed?
+    end
+
+    private def incoming(kind) : Channel(Stream)
+      kind.bidirectional? ? @incoming[:bidirectional] : @incoming[:unidirectional]
+    end
+
+    # Takes a stream that the peer has opened for this session. Returns false if the
+    # session is over.
+    #
+    # :nodoc:
+    def deliver(quic : QUIC::Stream) : Bool
+      stream = Stream.new(self, quic)
+      return false unless register(stream)
+      @streams_received.add(1)
+      queue = incoming(quic.kind)
+      @delivery_mutex.synchronize do
+        next if enqueue(queue, stream)
+        remove_withdrawn(queue)
+        stream.close unless enqueue(queue, stream)
       end
+      true
+    rescue Channel::ClosedError
+      # Ended together with all others.
+      true
     end
 
-    # Opens a new send-only unidirectional stream (W3C `createUnidirectionalStream(options)`).
-    #
-    # Raises `SessionError` if the session is not connected or draining.
-    #
-    # ```
-    # stream = session.create_unidirectional_stream
-    # stream.send("one-way notification")
-    # stream.finish
-    # ```
-    def create_unidirectional_stream(options : SendStreamOptions = SendStreamOptions.new) : SendStream
-      ensure_open_for_streams!
-      qs = @http3_session.open_uni_stream
-      @stats.uni_streams_opened += 1
-      SendStream.new(qs, send_order: options.send_order)
-    end
-
-    # Opens a new send-only unidirectional stream with a keyword `send_order` priority hint.
-    #
-    # ```
-    # stream = session.create_unidirectional_stream(send_order: 50_i64)
-    # stream.send("telemetry")
-    # stream.finish
-    # ```
-    def create_unidirectional_stream(*, send_order : Int64?) : SendStream
-      create_unidirectional_stream(SendStreamOptions.new(send_order: send_order))
-    end
-
-    # Opens a new send-only unidirectional stream, yields it to the block, and
-    # automatically finishes writing (`SendStream#finish`) when the block exits.
-    #
-    # ```
-    # session.create_unidirectional_stream do |stream|
-    #   stream.send("event-payload")
-    # end
-    # ```
-    def create_unidirectional_stream(options : SendStreamOptions = SendStreamOptions.new, & : SendStream ->)
-      stream = create_unidirectional_stream(options)
-      begin
-        yield stream
-      ensure
-        stream.finish unless stream.closed?
-      end
-    end
-
-    # Signals a graceful drain to the peer by sending a `DRAIN_WEBTRANSPORT_SESSION`
-    # capsule (`0x78ae`) and transitioning to `State::Draining`.
-    #
-    # Has no effect if the session is already draining or closed.
-    #
-    # ```
-    # session.drain
-    # ```
-    def drain : Nil
-      return if closed? || draining?
-      @state = State::Draining
-      @http3_session.drain
-    end
-
-    # Closes the session using a `CloseInfo` struct (W3C `close(closeInfo)`),
-    # transmitting a `CLOSE_WEBTRANSPORT_SESSION` capsule (`0x2843`).
-    #
-    # ```
-    # session.close(WebTransport::CloseInfo.new(close_code: 1000_u32, reason: "done"))
-    # ```
-    def close(close_info : CloseInfo) : Nil
-      close(close_code: close_info.close_code, reason: close_info.reason)
-    end
-
-    # Closes the session with `close_code` and `reason` (W3C `close({ closeCode, reason })`),
-    # transmitting a `CLOSE_WEBTRANSPORT_SESSION` capsule (`0x2843`).
-    #
-    # Raises `ArgumentError` if `reason.bytesize` exceeds `CloseInfo::MAX_REASON_BYTES`.
-    #
-    # ```
-    # session.close(close_code: 0_u32, reason: "shutdown")
-    # ```
-    def close(close_code : UInt32 = 0_u32, reason : String = "") : Nil
-      return if closed?
-      info = CloseInfo.new(close_code, reason)
-      @state = State::Closed
-      @close_info = info
-      begin
-        @http3_session.close(close_code, reason)
-      rescue ex
-        Log.debug(exception: ex) { "Error closing underlying HTTP/3 WebTransport session #{id}" }
-      end
-      finalize_closed(info)
-    end
-
-    # Registers a callback invoked when the peer sends a `DRAIN_WEBTRANSPORT_SESSION`
-    # capsule, returning `self`.
-    #
-    # ```
-    # session.on_drain do
-    #   puts "Server is draining; migrate to a new session"
-    # end
-    # ```
-    def on_drain(&block : ->) : self
-      @on_drain = block
-      self
-    end
-
-    # Registers a callback invoked with `CloseInfo` when the session closes (either
-    # locally or via a peer `CLOSE_WEBTRANSPORT_SESSION` capsule), returning `self`.
-    #
-    # If the session is already closed, the callback is spawned immediately.
-    #
-    # ```
-    # session.on_close do |info|
-    #   puts "Session closed (#{info.close_code}): #{info.reason}"
-    # end
-    # ```
-    def on_close(&block : CloseInfo ->) : self
-      if info = @close_info
-        spawn { block.call(info) }
+    private def enqueue(queue, stream) : Bool
+      select
+      when queue.send(stream)
+        true
       else
-        @on_close_callbacks << block
-      end
-      self
-    end
-
-    # :nodoc:
-    protected def send_datagram_internal(data : Bytes | String) : Nil
-      raise SessionError.new("WebTransport session is closed") if closed?
-      payload = data.is_a?(String) ? data.to_slice : data
-      @http3_session.send_datagram(payload)
-      dg = @stats.datagrams
-      dg.sent += 1
-      @stats.datagrams = dg
-    end
-
-    # :nodoc:
-    protected def read_datagram_internal : Bytes?
-      if data = @http3_session.read_datagram
-        dg = @stats.datagrams
-        dg.received += 1
-        @stats.datagrams = dg
-        data
+        false
       end
     end
 
-    protected def ensure_open_for_streams! : Nil
-      unless @state == State::Connected || @state == State::Draining
-        raise SessionError.new("WebTransport session is not connected (state=#{@state})")
-      end
-    end
-
-    protected def start_capsule_loop : Nil
-      return if @capsule_loop_started
-      @capsule_loop_started = true
-
-      spawn(name: "WebTransport Capsule Reader #{id}") do
-        loop do
-          break if @state == State::Closed
-          capsule = begin
-            @http3_session.read_capsule
-          rescue ex
-            Log.debug(exception: ex) { "Error reading WebTransport capsule on session #{id}" }
-            nil
-          end
-
-          case capsule
-          when HTTP3::Capsule::DrainWebTransportSessionCapsule
-            @state = State::Draining unless @state == State::Closed
-            @on_drain.try(&.call)
-          when HTTP3::Capsule::CloseWebTransportSessionCapsule
-            reason = truncate_close_reason(capsule.error_message)
-            info = CloseInfo.new(capsule.error_code, reason)
-            @state = State::Closed
-            @close_info = info
-            finalize_closed(info)
-            break
-          when nil
-            break if @http3_session.stream.quic_stream.finished_reading?
-            sleep 2.milliseconds
-          end
+    # The peer cannot have more streams open than fit, but those that it has reset do not
+    # count, although nobody has looked at them yet.
+    private def remove_withdrawn(queue) : Nil
+      kept = [] of Stream
+      loop do
+        select
+        when stream = queue.receive?
+          break unless stream
+          stream.withdrawn? ? stream.close : kept << stream
+        else
+          break
         end
       end
+      kept.each { |stream| enqueue(queue, stream) }
     end
 
-    private def truncate_close_reason(reason : String) : String
-      return reason if reason.bytesize <= CloseInfo::MAX_REASON_BYTES
-
-      bytes = reason.to_slice
-      limit = CloseInfo::MAX_REASON_BYTES
-      # Back off any trailing UTF-8 continuation bytes so we don't split a codepoint
-      while limit > 0 && (bytes[limit] & 0xc0_u8) == 0x80_u8
-        limit -= 1
+    # Returns false if the session is over.
+    private def register(stream) : Bool
+      @mutex.synchronize do
+        next false if @close_info
+        @streams[stream.id] = stream
+        true
       end
-      String.new(bytes[0, limit])
     end
 
-    private def finalize_closed(info : CloseInfo) : Nil
-      @incoming_bidirectional_streams.close
-      @incoming_unidirectional_streams.close
-      begin
-        @closed_channel.send(info)
-      rescue Channel::ClosedError
-      end
-      @closed_channel.close
-      callbacks = @on_close_callbacks.dup
-      @on_close_callbacks.clear
-      callbacks.each(&.call(info))
+    # :nodoc:
+    def forget(stream : Stream) : Nil
+      @mutex.synchronize { @streams.delete(stream.id) }
     end
 
-    private def wire_stream_callbacks : Nil
-      @http3_session.on_bidi_stream = ->(qs : QUIC::Stream) do
-        @stats.bidi_streams_accepted += 1
-        @incoming_bidirectional_streams.push(BidirectionalStream.new(qs))
-        nil
-      end
+    # Datagrams
 
-      @http3_session.on_uni_stream = ->(qs : QUIC::Stream) do
-        @stats.uni_streams_accepted += 1
-        @incoming_unidirectional_streams.push(ReceiveStream.new(qs))
-        nil
+    # The size of the largest datagram that can be sent. It changes with the path. Nil if
+    # the session is over.
+    def max_datagram_size : Int32?
+      @tunnel.max_datagram_size unless closed?
+    end
+
+    # Queues a datagram, which may arrive or not, and in any order. Waits while many
+    # others were not sent yet, see `Config#http3`.
+    #
+    # Raises `DatagramError` if *data* is larger than `#max_datagram_size`, and
+    # `SessionClosed` if the session is over.
+    def send_datagram(data : Bytes) : Nil
+      send(data) do
+        @tunnel.send_datagram(data)
+        true
       end
+    end
+
+    # Same as `#send_datagram`, but returns false instead of waiting.
+    def send_datagram?(data : Bytes) : Bool
+      send(data) { @tunnel.send_datagram?(data) }
+    end
+
+    private def send(data, & : -> Bool) : Bool
+      check_open
+      sent = begin
+        yield
+      rescue error : QUIC::DatagramError
+        raise DatagramError.new(error.message, cause: error)
+      rescue error : QUIC::ConnectionError
+        raise SessionClosed.new(wait_closed)
+      rescue error : IO::Error
+        # The tunnel was closed meanwhile.
+        check_open
+        raise error
+      end
+      @datagrams_sent.add(1) if sent
+      sent
+    end
+
+    # Waits for a datagram. Returns nil when the session is over, after those that arrived
+    # before.
+    #
+    # If the application is too slow, the oldest are dropped, see
+    # `Config#datagram_queue` and `Config#datagram_max_age`.
+    #
+    # Raises `IO::TimeoutError` if nothing arrives within *timeout*.
+    def receive_datagram(timeout : Time::Span? = nil) : Bytes?
+      @datagrams.shift(timeout)
+    end
+
+    private def receive_datagrams : Nil
+      while data = @tunnel.receive_datagram
+        @datagrams.push(data)
+      end
+    end
+
+    # The end
+
+    # Whether the session is over.
+    def closed? : Bool
+      @over.closed?
+    end
+
+    # Why the session is over. Nil if it is not.
+    def close_info : CloseInfo?
+      @mutex.synchronize { @close_info }
+    end
+
+    # Waits until the session is over, and returns why. Raises `IO::TimeoutError` if it is
+    # not within *timeout*.
+    def wait_closed(timeout : Time::Span? = nil) : CloseInfo
+      wait(@over, timeout) || raise IO::TimeoutError.new("The session is not closed")
+      close_info || raise "BUG: no close info"
+    end
+
+    # Tells the peer that this side wants to end the session soon (`#draining?`). Both
+    # sides can go on using it. Does nothing if the session is over.
+    #
+    # A server also tells this to all clients in `Server#close`.
+    def drain : Nil
+      write_capsule(DRAIN_SESSION, Bytes.empty) unless closed?
+    rescue IO::Error
+      # Then there is no need any more.
+    end
+
+    # Whether the peer wants to end the session soon, or the server is shutting down.
+    # The application should finish what it is doing, and close the session.
+    def draining? : Bool
+      @draining.closed?
+    end
+
+    # Waits until the session is `#draining?`, or over. Returns false if it does not
+    # happen within *timeout*.
+    def wait_draining(timeout : Time::Span? = nil) : Bool
+      wait(@draining, timeout)
+    end
+
+    # :nodoc:
+    def begin_draining : Nil
+      @draining.close
+    end
+
+    # Ends the session, and all of its streams. The peer gets *code* and *reason*, which
+    # is cut off after 1024 bytes. Does nothing if the session is over; the first reason
+    # counts.
+    #
+    # Returns when the peer has confirmed this, or after `Config#close_timeout`.
+    def close(code : UInt32 = 0_u32, reason : String = "") : Nil
+      info = CloseInfo.new(code, reason, local: true)
+      finish(info) do
+        write_capsule(CLOSE_SESSION, info.to_slice)
+        @tunnel.close_write
+      rescue IO::Error
+        # It does not read, or is gone.
+        @tunnel.reset(ErrorCode::SESSION_GONE)
+      end
+      wait_done
+    end
+
+    # Ends the session because of *error*. The peer gets *code* of HTTP/3.
+    #
+    # :nodoc:
+    def fail(error : Exception, code : HTTP3::ErrorCode | UInt64) : Nil
+      finish(CloseInfo.new(local: true, error: error)) do
+        @tunnel.reset(code)
+        @tunnel.stop_sending(code)
+      end
+      wait_done
+    end
+
+    # Ends a session that never started.
+    #
+    # :nodoc:
+    def discard(error : Exception, code : HTTP3::ErrorCode | UInt64) : Nil
+      finish(CloseInfo.new(local: true, error: error)) do
+        @tunnel.reset(code)
+        @tunnel.stop_sending(code)
+      end
+      conclude
+    end
+
+    # Waits until the peer has ended its side too.
+    private def wait_done : Nil
+      return if wait(@done, @config.close_timeout)
+      @tunnel.reset(ErrorCode::SESSION_GONE)
+      @tunnel.stop_sending(ErrorCode::SESSION_GONE)
+      @done.receive?
+    end
+
+    # Waits until *event*, which is a channel that is closed.
+    private def wait(event : Channel(Nil), timeout : Time::Span?) : Bool
+      unless timeout
+        event.receive?
+        return true
+      end
+      select
+      when event.receive?
+        true
+      when timeout(timeout)
+        false
+      end
+    end
+
+    # Makes the application see that the session is over, and runs the block, which
+    # tells the peer. Only the first call has an effect.
+    private def finish(info : CloseInfo, &) : Nil
+      streams = @mutex.synchronize do
+        return if @close_info
+        @close_info = info
+        @streams.values.tap { @streams.clear }
+      end
+      @over.close
+      yield
+    ensure
+      if streams
+        @incoming.each_value(&.close)
+        @datagrams.close
+        @draining.close
+        streams.each(&.abandon(ErrorCode::SESSION_GONE))
+      end
+    end
+
+    private def receive_capsules : Nil
+      reader = HTTP3::Capsule::Reader.new(@tunnel, types: CAPSULES)
+      reader.each do |capsule|
+        case capsule.type
+        when HTTP3::Capsule::DATAGRAM then @datagrams.push(capsule.value) unless closed?
+        when CLOSE_SESSION            then return receive_close(capsule.value)
+        when DRAIN_SESSION
+          raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "WT_DRAIN_SESSION with a value") unless capsule.value.empty?
+          @draining.close
+        end
+      end
+      # This means the same as the code 0.
+      finish(CloseInfo.new) { }
+    rescue error : HTTP3::StreamError
+      Log.debug(exception: error) { "The peer violated the protocol" }
+      finish(CloseInfo.new(local: true, error: error)) { }
+      @tunnel.reset(HTTP3::ErrorCode::MessageError)
+      @tunnel.stop_sending(HTTP3::ErrorCode::MessageError)
+    rescue error : IO::Error
+      finish(CloseInfo.new(error: error)) { }
+    ensure
+      conclude
+    end
+
+    private def receive_close(value) : Nil
+      info = CloseInfo.parse(value)
+      finish(info) { }
+      @tunnel.read_timeout = @config.close_timeout
+      return unless @tunnel.read_byte
+      raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "Data after WT_CLOSE_SESSION")
+    end
+
+    private def conclude : Nil
+      @tunnel.close
+      @on_done.call(self)
+    ensure
+      @done.close
+    end
+
+    private def write_capsule(type, value) : Nil
+      @tunnel_mutex.synchronize { HTTP3::Capsule.new(type, value).to_io(@tunnel) }
+    end
+
+    # Keeps capsules apart from each other.
+    @tunnel_mutex = Sync::Mutex.new
+
+    private def check_open : Nil
+      close_info.try { |info| raise SessionClosed.new(info) }
+    end
+
+    # What happened so far.
+    def stats : Stats
+      Stats.new(
+        streams_opened: @streams_opened.get,
+        streams_received: @streams_received.get,
+        datagrams_sent: @datagrams_sent.get,
+        datagrams_received: @datagrams.received,
+        datagrams_dropped: @datagrams.dropped,
+        datagrams_expired: @datagrams.expired,
+        connection: @connection.session.stats)
+    end
+
+    def inspect(io : IO) : Nil
+      io << "#<WebTransport::Session " << id << ' ' << remote_address << '>'
     end
   end
 end

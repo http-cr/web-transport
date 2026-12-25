@@ -1,50 +1,311 @@
 require "../spec_helper"
 
+private URL = "https://127.0.0.1"
+
+private def connect(port, resource = "/", **options) : WebTransport::Session
+  WebTransport.connect("#{URL}:#{port}#{resource}", Fixtures.client_context, **options, config: config)
+end
+
+private def refusal(port, resource = "/", **options) : WebTransport::SessionRefused
+  expect_raises(WebTransport::SessionRefused) { connect(port, resource, **options) }
+end
+
+private def error_of(&) : Exception
+  yield
+  RuntimeError.new("It worked")
+rescue error
+  error
+end
+
 describe WebTransport::Server do
-  it "initializes with default SecurityPolicy, empty active_sessions, and started? false" do
-    ssl_ctx = OpenSSL::SSL::Context::Server.new
-    server = WebTransport::Server.new("127.0.0.1", 0, ssl_ctx)
-
-    server.host.should eq("127.0.0.1")
-    server.port.should eq(0)
-    server.started?.should be_false
-    server.active_sessions.should be_empty
-    server.security_policy.allowed_origins.should be_empty
-    server.security_policy.allowed_paths.should be_empty
-    server.security_policy.require_origin?.should be_false
-  end
-
-  it "wires a custom SecurityPolicy and supports both block and #on_session registration" do
-    ssl_ctx = OpenSSL::SSL::Context::Server.new
-    policy = WebTransport::SecurityPolicy.new(
-      allowed_origins: ["https://allowed.example"],
-      allowed_paths: ["/wt"],
-      require_origin: true
-    )
-
-    block_server = WebTransport::Server.new("127.0.0.1", 4433, ssl_ctx, security_policy: policy) do |session|
-      session.accept
+  it "gives the handler the request" do
+    requests = Channel(WebTransport::Request).new(1)
+    handler = handler do |request|
+      requests.send(request)
+      request.accept.close
     end
-    block_server.security_policy.should eq(policy)
-    block_server.security_policy.require_origin?.should be_true
-    block_server.security_policy.allowed_origins.should contain("https://allowed.example")
-    block_server.security_policy.allowed_paths.should contain("/wt")
-    block_server.active_sessions.should be_empty
-
-    chained_server = WebTransport::Server.new("127.0.0.1", 4434, ssl_ctx, security_policy: policy)
-    ret = chained_server.on_session(&.accept)
-    ret.should eq(chained_server)
-    chained_server.active_sessions.should be_empty
+    with_server(handler) do |port|
+      headers = HTTP::Headers{"X-Token" => "secret"}
+      session = connect(port, "/chat/1?room=a%20b&x=1", headers: headers, origin: "http://127.0.0.1:8080", protocols: {"b", "a"})
+      request = receive(requests)
+      request.resource.should eq "/chat/1?room=a%20b&x=1"
+      request.path.should eq "/chat/1"
+      request.query_params["room"].should eq "a b"
+      request.authority.should eq "127.0.0.1:#{port}"
+      request.headers["X-Token"].should eq "secret"
+      request.origin.should eq "http://127.0.0.1:8080"
+      request.protocols.should eq ["b", "a"]
+      request.remote_address.address.should eq "127.0.0.1"
+      request.answered?.should be_true
+      headers.should eq HTTP::Headers{"X-Token" => "secret"}
+      session.close
+    end
   end
 
-  it "allows idempotent stop and drain_all before listening" do
-    ssl_ctx = OpenSSL::SSL::Context::Server.new
-    server = WebTransport::Server.new("127.0.0.1", 0, ssl_ctx)
+  it "ends the session when the handler returns" do
+    with_server(handler(&.accept)) do |port|
+      connect(port).wait_closed(LIMIT).clean?.should be_true
+    end
+  end
 
-    server.drain_all
-    server.stop
-    server.stop
-    server.active_sessions.should be_empty
-    server.started?.should be_false
+  it "refuses sessions with the status and headers of the handler" do
+    with_server(handler(&.reject(:unauthorized, HTTP::Headers{"X-Reason" => "password"}))) do |port, server|
+      error = refusal(port)
+      error.status.should eq HTTP::Status::UNAUTHORIZED
+      error.headers["X-Reason"].should eq "password"
+      server.sessions.should be_empty
+    end
+    expect_no_fibers
+  end
+
+  it "refuses with status 403 by default" do
+    with_server(handler(&.reject)) { |port| refusal(port).status.should eq HTTP::Status::FORBIDDEN }
+  end
+
+  it "refuses sessions that the handler does not answer" do
+    with_server(handler { }) { |port| refusal(port).status.should eq HTTP::Status::METHOD_NOT_ALLOWED }
+  end
+
+  it "refuses to answer twice, or to reject with a success" do
+    errors = Channel(Exception).new(3)
+    handler = handler do |request|
+      errors.send(error_of { request.reject(:ok) })
+      session = request.accept
+      errors.send(error_of { request.accept })
+      errors.send(error_of { request.reject })
+      session.wait_closed
+    end
+    with_server(handler) do |port|
+      session = connect(port)
+      receive(errors).should be_a ArgumentError
+      2.times { receive(errors).should be_a HTTP3::Error }
+      session.closed?.should be_false
+      session.close
+    end
+  end
+
+  it "survives handlers that raise" do
+    handler = handler do |request|
+      case request.path
+      when "/before" then raise "before"
+      when "/after"
+        # The client knows that it was accepted when it opens a stream.
+        request.accept.accept_stream
+        raise "after"
+      else request.accept.wait_closed
+      end
+    end
+    with_server(handler) do |port, server|
+      client = new_client(port)
+      good = client.connect
+      Log.capture("web-transport") do |logs|
+        expect_raises(WebTransport::SessionRefused) { client.connect("/before") }.status.should eq HTTP::Status::INTERNAL_SERVER_ERROR
+        logs.check(:error, /Unhandled/)
+        broken = client.connect("/after")
+        broken.open_stream
+        broken.wait_closed(LIMIT).error.should(be_a(QUIC::StreamReset)).code.should eq HTTP3::ErrorCode::InternalError.value
+        logs.next(:error, /Unhandled/)
+      end
+      good.closed?.should be_false
+      server.sessions.size.should eq 1
+      client.close
+    end
+    expect_no_fibers
+  end
+
+  it "allows a limited number of sessions per connection" do
+    with_server(idle_handler, config(&.max_sessions=(2))) do |port, server|
+      Raw::Client.open(port) do |client|
+        first = client.connect
+        client.connect
+        third = client.open(BIDI, Raw.connect)
+        Raw.reset_code(third).should eq HTTP3::ErrorCode::RequestRejected.value
+        # Others have their own limit.
+        connect(port).close
+        # And there is room when one ends.
+        first.close_write
+        eventually { server.sessions.size == 1 }
+        client.connect
+      end
+    end
+  end
+
+  it "refuses clients without support for WebTransport or datagrams" do
+    with_server(idle_handler) do |port|
+      {0x2b603742, 0x33}.each do |missing|
+        Raw::Client.open(port, settings: Raw::SETTINGS.reject(missing)) do |client|
+          Raw.reset_code(client.open(BIDI, Raw.connect)).should eq HTTP3::ErrorCode::MessageError.value
+        end
+      end
+      # Drafts 7 to 9.
+      Raw::Client.open(port, settings: {0x33 => 1, 0xc671706a => 1}, &.connect)
+    end
+  end
+
+  it "offers drafts 2 and 7 to 9" do
+    with_server(idle_handler, config(&.max_sessions=(3))) do |port|
+      Raw::Client.open(port) do |client|
+        while stream = client.session.accept_stream(LIMIT)
+          break if HTTP3::Varint.read(stream) == 0
+        end
+        stream = stream.should_not be_nil
+        HTTP3::Varint.read(stream).should eq 4
+        payload = Bytes.new(HTTP3::Varint.read(stream))
+        stream.read_fully(payload)
+        io = IO::Memory.new(payload)
+        settings = {} of UInt64 => UInt64
+        while id = HTTP3::Varint.read?(io)
+          settings[id] = HTTP3::Varint.read(io)
+        end
+        settings.select({0x08_u64, 0x33_u64, 0x2b603742_u64, 0xc671706a_u64}).should eq({0x08 => 1, 0x33 => 1, 0x2b603742 => 1, 0xc671706a => 3})
+        # Not what it cannot do.
+        settings.keys.&({0x20b8933b_u64, 0x2c7cf000_u64, 0x14e9cd29_u64, 0x2b61_u64, 0x2b64_u64, 0x2b65_u64}.to_a).should be_empty
+      end
+    end
+  end
+
+  it "confirms draft 2 to those who ask" do
+    with_server(idle_handler) do |port|
+      Raw::Client.open(port) do |client|
+        {"sec-webtransport-http3-draft02" => "draft02", "x-other" => nil}.each do |header, answer|
+          connect = client.open(BIDI, Raw.connect({header, "1"}))
+          Raw.read_headers(connect)["sec-webtransport-http3-draft"]?.should eq answer
+        end
+      end
+    end
+  end
+
+  it "refuses pages of other hosts by default" do
+    with_server(idle_handler) do |port|
+      connect(port).close
+      connect(port, origin: "http://127.0.0.1:1234").close
+      refusal(port, origin: "https://evil.example").status.should eq HTTP::Status::FORBIDDEN
+      refusal(port, origin: "null").status.should eq HTTP::Status::FORBIDDEN
+      Raw::Client.open(port) do |client|
+        connect = client.open(BIDI, Raw.connect({"origin", "https://localhost"}, {"origin", "https://localhost"}))
+        Raw.read_headers(connect)[":status"].should eq "403"
+      end
+    end
+  end
+
+  it "allows the pages that it is told to" do
+    with_server(idle_handler, origins: WebTransport::OriginPolicy.new({"https://good.example"})) do |port|
+      connect(port, origin: "https://good.example").close
+      refusal(port, origin: "https://127.0.0.1").status.should eq HTTP::Status::FORBIDDEN
+    end
+    with_server(idle_handler, origins: WebTransport::OriginPolicy.any) do |port|
+      connect(port, origin: "https://evil.example").close
+    end
+  end
+
+  describe "application protocols" do
+    it "are chosen by the server" do
+      protocol = Channel(String?).new(1)
+      handler = handler do |request|
+        session = request.accept(protocol: request.protocols.find(&.ends_with?("2\"")))
+        protocol.send(session.protocol)
+        session.wait_closed
+      end
+      with_server(handler) do |port|
+        session = connect(port, protocols: {"chat 1", %(chat \\ "2")})
+        session.protocol.should eq %(chat \\ "2")
+        receive(protocol).should eq %(chat \\ "2")
+        session.close
+        connect(port, protocols: {"chat 1"}).tap(&.protocol.should(be_nil)).close
+      end
+    end
+
+    it "have to be offered" do
+      errors = Channel(Exception).new(1)
+      handler = handler do |request|
+        errors.send(error_of { request.accept(protocol: "other") })
+      end
+      with_server(handler) do |port|
+        refusal(port, protocols: {"mine"})
+        receive(errors).should be_a ArgumentError
+      end
+    end
+  end
+
+  it "handles other requests too" do
+    http = ->(context : HTTP::Server::Context) { context.response.print("Hello #{context.request.path}") }
+    with_server(idle_handler, http: http) do |port|
+      client = HTTP3::Client.new("127.0.0.1", port, Fixtures.client_context)
+      client.get("/x").body.should eq "Hello /x"
+      client.close
+    end
+    with_server(idle_handler) do |port|
+      client = HTTP3::Client.new("127.0.0.1", port, Fixtures.client_context)
+      client.get("/x").status.should eq HTTP::Status::NOT_FOUND
+      client.close
+    end
+  end
+
+  it "can be bound to several addresses, also of IPv6" do
+    server = WebTransport::Server.new(Fixtures.server_context, config: config, &idle_handler)
+    {"127.0.0.1", "::1"}.each { |host| server.bind(host, 0) }
+    server.addresses.map(&.address).should eq ["127.0.0.1", "::1"]
+    listening = in_fiber { server.listen }
+    connect(server.addresses[0].port).close
+    WebTransport.connect("https://[::1]:#{server.addresses[1].port}/", Fixtures.client_context, &.closed?.should(be_false))
+    server.closed?.should be_false
+    server.close
+    server.closed?.should be_true
+    receive(listening).should be_nil
+  end
+
+  describe "#close" do
+    it "tells clients to end, and lets them" do
+      with_server(idle_handler) do |port, server|
+        session = connect(port)
+        closing = in_fiber { server.close(LIMIT) }
+        session.wait_draining(LIMIT).should be_true
+        session.closed?.should be_false
+        session.close(1_u32, "as you wish")
+        receive(closing).should be_nil
+      end
+      expect_no_fibers
+    end
+
+    it "closes sessions that do not end in time, and tells them why" do
+      with_server(idle_handler) do |port, server|
+        sessions = Array.new(3) { connect(port) }
+        server.close(Time::Span::ZERO, code: 99_u32, reason: "maintenance")
+        sessions.each do |session|
+          info = session.wait_closed(LIMIT)
+          {info.code, info.reason, info.error}.should eq({99_u32, "maintenance", nil})
+        end
+        server.sessions.should be_empty
+        server.close
+      end
+    end
+  end
+
+  it "rejects configurations that contradict themselves" do
+    config = config(&.max_sessions=(128))
+    expect_raises(ArgumentError, "max_sessions") { WebTransport::Server.new(Fixtures.server_context, config: config, &idle_handler) }
+  end
+end
+
+describe WebTransport::Extension do
+  it "adds sessions to an existing server" do
+    sessions = WebTransport::Extension.new(config: config, &echo_handler)
+    server = HTTP3::Server.new(Fixtures.server_context, config: sessions.config.http3, extensions: {sessions}, &.response.print("Hello"))
+    port = server.bind("127.0.0.1", 0).port
+    spawn { server.listen }
+    session = connect(port)
+    session.open_stream do |stream|
+      stream << "x"
+      stream.close_write
+      stream.gets_to_end.should eq "x"
+    end
+    sessions.sessions.size.should eq 1
+    sessions.close(Time::Span::ZERO, code: 3_u32)
+    session.wait_closed(LIMIT).code.should eq 3
+    refusal(port).status.should be_nil
+    http = HTTP3::Client.new("127.0.0.1", port, Fixtures.client_context)
+    http.get("/").body.should eq "Hello"
+    http.close
+    server.close
   end
 end
