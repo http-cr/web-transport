@@ -77,10 +77,11 @@ module WebTransport
     #
     # Raises `SessionRefused` if the server does not want the session, `Error` if it does
     # not support WebTransport or allows no further session, `IO::TimeoutError` if it takes
-    # longer than `Config#connect_timeout`, `SessionClosed` if the client is closed
-    # meanwhile, `QUIC::CertificateError` if the server is not trusted, another
-    # `QUIC::ConnectionError` if there is no connection, and `Socket::Error` if the host
-    # has no address. All of them are `IO::Error`s.
+    # longer than `Config#connect_timeout`, `QUIC::CertificateError` if the server is not
+    # trusted, another `QUIC::ConnectionError` if there is no connection, and
+    # `Socket::Error` if the host has no address. If the client is closed meanwhile, it
+    # raises `SessionClosed`, or another error if there was no request yet. All of them are
+    # `IO::Error`s.
     def connect(resource : String = "/", *, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
                 protocols : Enumerable(String) = [] of String) : Session
       request(resource, origin, headers, protocols, dedicated: false)
