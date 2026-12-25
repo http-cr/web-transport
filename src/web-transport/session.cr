@@ -234,15 +234,23 @@ module WebTransport
     private def handle(stream, error_code, block) : Nil
       block.call(stream)
     rescue error
+      begin
+        report(stream, error)
+      ensure
+        # Even if that fails: the end must not look like a good one.
+        stream.reset(error_code) if stream.writable?
+        stream.stop_sending(error_code) if stream.readable?
+      end
+    ensure
+      stream.close
+    end
+
+    private def report(stream, error) : Nil
       if error.is_a?(IO::Error)
         Log.debug(exception: error) { "Giving up #{stream.inspect}" }
       else
         Log.error(exception: error) { "Unhandled exception in the handler of #{stream.inspect}" }
       end
-      stream.reset(error_code) if stream.writable?
-      stream.stop_sending(error_code) if stream.readable?
-    ensure
-      stream.close
     end
 
     private def incoming(kind) : Channel(Stream)

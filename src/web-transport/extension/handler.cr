@@ -91,15 +91,23 @@ module WebTransport
           request.reject?(:method_not_allowed)
         end
       rescue error
+        begin
+          report(error)
+        ensure
+          # Even if that fails: the end must not look like a good one.
+          if session = request.session
+            session.fail(error, HTTP3::ErrorCode::InternalError)
+          else
+            request.reject?(:internal_server_error)
+          end
+        end
+      end
+
+      private def report(error) : Nil
         if error.is_a?(IO::Error)
           Log.debug(exception: error) { "A session failed" }
         else
           Log.error(exception: error) { "Unhandled exception in the handler of a session" }
-        end
-        if session = request.session
-          session.fail(error, HTTP3::ErrorCode::InternalError)
-        else
-          request.reject?(:internal_server_error)
         end
       end
 

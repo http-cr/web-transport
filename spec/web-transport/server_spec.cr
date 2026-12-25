@@ -1,5 +1,12 @@
 require "../spec_helper"
 
+# Raises when somebody wants to know what it is.
+private class Unspeakable < Exception
+  def message : String?
+    raise ArgumentError.new("The log failed")
+  end
+end
+
 private URL = "https://127.0.0.1"
 
 private def connect(port, resource = "/", **options) : WebTransport::Session
@@ -144,6 +151,30 @@ describe WebTransport::Server do
       client.close
     end
     expect_no_fibers
+  end
+
+  it "breaks sessions and streams even if the error cannot be logged" do
+    handler = handler do |request|
+      raise Unspeakable.new if request.path == "/before"
+      session = request.accept
+      raise Unspeakable.new if session.accept_stream.try(&.gets_to_end) == "session"
+      session.handle_streams(error_code: 5_u32) { |_| raise Unspeakable.new }
+    end
+    with_server(handler) do |port, _|
+      client = new_client(port)
+      Log.builder.bind("web-transport", :error, Log::IOBackend.new(IO::Memory.new, dispatcher: :sync))
+      # The fibers say on standard error what has happened to them.
+      expect_raises(WebTransport::SessionRefused) { client.connect("/before") }
+      session = client.connect
+      session.open_stream(&.<<("session"))
+      session.wait_closed(LIMIT).error.should(be_a(QUIC::StreamReset)).code.should eq HTTP3::ErrorCode::InternalError.value
+      session = client.connect
+      session.open_stream(&.<<("stream"))
+      expect_raises(WebTransport::StreamReset) { exchange(session, "x") }.code.should eq 5
+      client.close
+    ensure
+      Log.setup(:none)
+    end
   end
 
   it "allows a limited number of sessions per connection" do
