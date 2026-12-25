@@ -200,9 +200,99 @@ describe WebTransport::Client do
   it "gives up if there is no server" do
     socket = UDPSocket.new
     socket.bind("127.0.0.1", 0)
+    # The handshake alone could take longer.
     config = config(&.connect_timeout=(100.milliseconds))
-    expect_raises(IO::Error) { WebTransport.connect(url(socket.local_address.port), Fixtures.client_context, config: config) }
+    config.http3.quic.handshake_timeout = LIMIT
+    expect_raises(IO::TimeoutError) { WebTransport.connect(url(socket.local_address.port), Fixtures.client_context, config: config) }
     socket.close
+    expect_no_fibers
+  end
+
+  it "gives up if the server allows no other request" do
+    server_config = config do |config|
+      config.max_sessions = 2
+      config.http3.quic.max_streams_bidi = 1
+    end
+    with_server(idle_handler, server_config) do |port|
+      client = new_client(port, config: config(&.connect_timeout=(2.seconds)))
+      session = client.connect
+      expect_raises(IO::TimeoutError) { client.connect }
+      # The connection is not to blame.
+      session.closed?.should be_false
+      session.close
+      client.connect.id.should eq 4
+      client.close
+    end
+  end
+
+  it "can be closed at once while it waits for a session" do
+    gate = Channel(Nil).new
+    requests = Channel(Nil).new(1)
+    with_server(handler { |_| requests.send(nil); gate.receive? }) do |port, _|
+      client = new_client(port)
+      result = in_fiber { client.connect }
+      receive(requests)
+      client.sessions.should be_empty
+      start = Time.instant
+      client.close
+      # Neither for the server nor for the timeout.
+      (Time.instant - start).should be < LIMIT / 2
+      receive(result).should(be_a(WebTransport::SessionClosed)).info.local?.should be_true
+      gate.close
+    end
+    expect_no_fibers
+  end
+
+  it "does not use a connection again whose server has disappeared" do
+    Network.open(0) do |network|
+      # The old one does not wait long for the client in the end.
+      with_server(idle_handler, config(&.close_timeout=(50.milliseconds))) do |old_port|
+        network.server_port = old_port
+        client = new_client(network.port, config: config { |config| config.connect_timeout = 2.seconds; config.close_timeout = 50.milliseconds })
+        client.connect.close
+        lost = client.connect
+        # Another server takes its place, which knows nothing about the connection.
+        with_server(idle_handler) do |new_port|
+          # It answers with stateless resets that mean nothing to the client.
+          network.server_port = new_port
+          network.rebind
+          expect_raises(IO::TimeoutError) { client.connect }
+          session = begin
+            client.connect
+          rescue IO::TimeoutError
+            # The last packets of the old one can have arrived during the first attempt.
+            client.connect
+          end
+          session.id.should eq 0
+          lost.closed?.should be_false
+          client.close
+        end
+      end
+    end
+    expect_no_fibers
+  end
+
+  it "connects again at once if the server was restarted with the same secret" do
+    secret = QUIC::TokenSecret.random
+    server_config = config do |config|
+      config.http3.quic.secret = secret
+      config.close_timeout = 50.milliseconds
+    end
+    Network.open(0) do |network|
+      with_server(idle_handler, server_config) do |old_port|
+        network.server_port = old_port
+        client = new_client(network.port)
+        session = client.connect
+        with_server(idle_handler, server_config) do |new_port|
+          network.server_port = new_port
+          network.rebind
+          session.send_datagram(Bytes.new(100))
+          session.wait_closed(LIMIT).error.should be_a QUIC::ConnectionError
+          client.connect.id.should eq 0
+          client.close
+        end
+      end
+    end
     expect_no_fibers
   end
 

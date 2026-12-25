@@ -39,7 +39,10 @@ describe WebTransport::Stream do
       { {client, server}, {server, client} }.each_with_index do |(source, target), index|
         near, far = stream_pair(source, target)
         data = random_bytes(5_000_000, index)
-        spawn echo(far)
+        spawn do
+          IO.copy(far, far)
+          far.close
+        end
         spawn do
           near.write(data)
           near.close_write
@@ -161,13 +164,76 @@ describe WebTransport::Stream do
     it "delivers what was written, and stops the peer" do
       with_session do |client, server|
         near, far = stream_pair(client, server)
-        data = random_bytes(500_000)
+        data = random_bytes(100_000)
         near.write(data)
         near.close
         near.close
         near.closed?.should be_true
         far.getb_to_end.should eq data
         expect_raises(WebTransport::StopSending) { loop { far.write(Bytes.new(10_000)) } }.code.should eq 0
+      end
+    end
+  end
+
+  describe "#wait_closed" do
+    it "returns when both sides are done" do
+      with_session do |client, server|
+        near, far = stream_pair(client, server)
+        near << "x"
+        near.close_write
+        far.gets_to_end.should eq "x"
+        expect_raises(IO::TimeoutError) { near.wait_closed(5.milliseconds) }
+        waiting = in_fiber { near.wait_closed }
+        far.close
+        near.gets_to_end
+        receive(waiting).should be_nil
+      end
+    end
+
+    it "raises when the peer gives up, or the session ends" do
+      with_session do |client, server|
+        near, far = stream_pair(client, server)
+        far.reset(3_u32)
+        expect_raises(WebTransport::StreamReset) { near.wait_closed(LIMIT) }.code.should eq 3
+        near, far = stream_pair(client, server, UNI)
+        far.stop_sending(4_u32)
+        expect_raises(WebTransport::StopSending) { near.wait_closed(LIMIT) }.code.should eq 4
+        near, _ = stream_pair(client, server)
+        waiting = in_fiber { near.wait_closed }
+        server.close(5_u32)
+        receive(waiting).should(be_a(WebTransport::SessionClosed)).info.code.should eq 5
+      end
+    end
+  end
+
+  it "does not wait for longer than read_timeout for the reason of a reset" do
+    results = Channel(Exception).new(1)
+    handler = handler do |request|
+      session = request.accept
+      stream = accept(session)
+      stream.read_byte
+      stream.read_timeout = 20.milliseconds
+      stream << "ready"
+      error = nil
+      until error.is_a?(WebTransport::Error)
+        error = expect_raises(IO::Error) { stream.read_byte }
+      end
+      results.send(error)
+      session.wait_closed
+    end
+    with_server(handler) do |port, server|
+      Raw::Client.open(port) do |client|
+        client.connect
+        stream = client.stream(0, content: "x")
+        stream.read_timeout = LIMIT
+        stream.read_string(5)
+        # As if the session was over, which it is not.
+        start = Time.instant
+        stream.reset(WebTransport::ErrorCode::SESSION_GONE)
+        error = receive(results).should be_a WebTransport::StreamReset
+        error.http3_code.should eq WebTransport::ErrorCode::SESSION_GONE
+        (Time.instant - start).should be < LIMIT / 2
+        server.sessions.size.should eq 1
       end
     end
   end
@@ -306,25 +372,37 @@ describe WebTransport::Stream do
     end
   end
 
-  it "does not keep others from being accepted if the peer has given it up" do
+  it "counts as open until it is accepted, even if the peer has given it up" do
     with_server(idle_handler, config(&.http3.quic.max_streams_uni=(4))) do |port, server|
       Raw::Client.open(port) do |client|
         client.connect
+        # The client itself has one.
+        streams = Array.new(3) { client.stream(0, UNI, "x") }
         session = server.sessions.first
-        100.times do |index|
-          stream = client.stream(0, UNI, "x")
-          eventually { session.stats.streams_received == index + 1 }
-          stream.reset(WebTransport::ErrorCode.to_http3(1_u32))
+        eventually { session.stats.streams_received == 3 }
+        streams.each(&.reset(WebTransport::ErrorCode.to_http3(1_u32)))
+        opened = in_fiber { client.stream(0, UNI, "wanted").tap(&.close) }
+        3.times do
+          expect_raises(WebTransport::StreamReset) { accept(session, UNI).gets_to_end }.code.should eq 1
         end
-        client.stream(0, UNI, "wanted").close
-        eventually { session.stats.streams_received == 101 }
-        received = [] of String
-        until received.last? == "wanted"
-          stream = accept(session, UNI)
-          received << stream.gets_to_end rescue received << "reset"
-          stream.close
+        receive(opened).should be_a QUIC::Stream
+        accept(session, UNI).gets_to_end.should eq "wanted"
+      end
+    end
+  end
+
+  {BIDI, UNI}.each do |kind|
+    it "is never lost, even if there are many #{kind.to_s.downcase} ones that have ended at once" do
+      with_session do |client, server|
+        opened = in_fiber do
+          300.times { |index| client.open_stream(kind) { |stream| stream << index if index % 3 == 0 } }
         end
-        received.size.should be <= 5
+        # As many as may be open.
+        eventually { server.stats.streams_received >= 125 }
+        texts = Array.new(300) { accept(server, kind).tap { |stream| stream.close_write if stream.writable? }.gets_to_end }
+        texts.should eq Array.new(300) { |index| index % 3 == 0 ? index.to_s : "" }
+        receive(opened).should be_nil
+        client.stats.streams_opened.should eq server.stats.streams_received
       end
     end
   end

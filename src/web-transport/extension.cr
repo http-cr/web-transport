@@ -18,7 +18,7 @@ module WebTransport
     #
     # :nodoc:
     ENABLED = 0x2b603742_u64
-    # The setting of drafts 7 to 9.
+    # The setting of drafts 7 to 12, of which 10 and later need more than that.
     #
     # :nodoc:
     MAX_SESSIONS = 0xc671706a_u64
@@ -37,6 +37,7 @@ module WebTransport
     getter handler : (Request ->)?
 
     @handlers = Set(Handler).new
+    # Guards the handlers, and whether new sessions are refused.
     @mutex = Sync::Mutex.new
     @closing = false
 
@@ -80,24 +81,58 @@ module WebTransport
       {FRAME_TYPE}
     end
 
+    # That of all drafts that this shard speaks.
+    def misplaced_frame_error : HTTP3::ErrorCode | UInt64
+      HTTP3::ErrorCode::FrameError
+    end
+
+    # They wait for `Session#accept_stream`, and before that maybe for their session.
+    def hold_streams? : Bool
+      true
+    end
+
     # The sessions that are not over, of all connections.
     def sessions : Array(Session)
-      @mutex.synchronize { @handlers.to_a }.flat_map(&.sessions)
+      handlers.flat_map(&.sessions)
+    end
+
+    # Also those that the server has not accepted yet.
+    #
+    # :nodoc:
+    def all_sessions : Array(Session)
+      handlers.flat_map(&.entries).compact_map(&.as?(Session))
+    end
+
+    private def handlers : Array(Handler)
+      @mutex.synchronize { @handlers.to_a }
     end
 
     # Refuses new sessions, asks the clients to end theirs, and closes those that are not
     # over after *timeout*, with *code* and *reason*. Returns when that is done.
+    #
+    # Requests that wait for the answer of a handler have until then, too. If one is
+    # accepted meanwhile, its session is told to end at once. Those that are not answered
+    # after *timeout* are rejected with status 503.
     def close(timeout : Time::Span = config.http3.drain_timeout, *, code : UInt32 = 0_u32, reason : String = "") : Nil
       deadline = Time.instant + timeout
       @mutex.synchronize { @closing = true }
-      until (sessions = self.sessions).empty?
+      # Requests can become sessions.
+      until (entries = handlers.flat_map(&.entries)).empty?
         WaitGroup.wait do |group|
-          sessions.each { |session| group.spawn { finish(session, deadline, code, reason) } }
+          entries.each { |entry| group.spawn { finish(entry, deadline, code, reason) } }
         end
       end
     end
 
-    private def finish(session, deadline, code, reason) : Nil
+    private def finish(request : Request, deadline, code, reason) : Nil
+      select
+      when request.settled.receive?
+      when timeout(Math.max(deadline - Time.instant, Time::Span::ZERO))
+        request.expire
+      end
+    end
+
+    private def finish(session : Session, deadline, code, reason) : Nil
       session.begin_draining
       session.drain
       session.wait_closed(Math.max(deadline - Time.instant, Time::Span::ZERO))

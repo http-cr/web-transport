@@ -22,6 +22,21 @@ module WebTransport
   # policy.allows?("https://example.org", "example.com:4433") # => false
   # policy.allows?("http://localhost:8000", "localhost:4433") # => true
   # ```
+  #
+  # **Without a list of its host names, a server believes any name that the client uses for
+  # it.** An attacker can make a name of their own lead to the address of a server, even
+  # one in the network of the user that they cannot reach themselves (DNS rebinding), and
+  # serve a page at that name. The certificate prevents this, because it is not for that
+  # name, but not if the page trusts the certificate by its hash, which is no secret
+  # (`serverCertificateHashes`). So with such certificates, or if the certificate is for
+  # more names than the server, tell which names it has:
+  #
+  # ```
+  # policy = WebTransport::OriginPolicy.same_host({"example.com", "*.example.com"})
+  # policy.allows?("https://www.example.com", "www.example.com:4433")  # => true
+  # policy.allows?("https://evil.example", "evil.example:4433")        # => false
+  # policy.allows?("https://www.example.com", "shop.example.com:4433") # => false
+  # ```
   class OriginPolicy
     # A scheme, a host in lower case, and a port.
     private record Origin, scheme : String, host : String, port : Int32 do
@@ -42,8 +57,7 @@ module WebTransport
 
       # Whether this, which can have a wildcard, stands for *other*.
       def covers?(other : Origin) : Bool
-        return false unless scheme == other.scheme && port == other.port
-        host.starts_with?("*.") ? other.host.ends_with?(host.lchop('*')) : host == other.host
+        scheme == other.scheme && port == other.port && OriginPolicy.covers?(host, other.host)
       end
     end
 
@@ -54,6 +68,8 @@ module WebTransport
     end
 
     @origins : Array(Origin)
+    # The names of the server itself, in lower case. Nil if it does not know them.
+    @hosts : Array(String)?
 
     # Allows pages from *origins*, like `"https://example.com"`, or
     # `"https://*.example.com"` for all subdomains of any depth, but not
@@ -65,14 +81,31 @@ module WebTransport
       @origins = origins.map { |text| parse(text) }.to_a
     end
 
-    private def initialize(@mode : Mode)
+    private def initialize(@mode : Mode, @hosts = nil)
       @origins = [] of Origin
     end
 
     # Allows pages from the host that the client wants to talk to, from any port. The
     # scheme has to be `https`, unless the host is the user's own system.
-    def self.same_host : self
-      new(Mode::SameHost)
+    #
+    # *hosts* are the names and addresses under which the server can be reached, like
+    # `"example.com"`, `"*.example.com"` for all subdomains, or `"[::1]"`. Pages of other
+    # hosts are not allowed, whatever the client says. Without it, see above.
+    #
+    # Raises `ArgumentError` if one of *hosts* is something else, like a URL, or if there are
+    # none.
+    def self.same_host(hosts : Enumerable(String)? = nil) : self
+      return new(Mode::SameHost) unless hosts
+      hosts = hosts.map { |host| parse_host(host) }.to_a
+      raise ArgumentError.new("No hosts") if hosts.empty?
+      new(Mode::SameHost, hosts)
+    end
+
+    private def self.parse_host(text) : String
+      # Has the same syntax as that of an origin.
+      origin = Origin.parse?("https://#{text}")
+      return origin.host if origin && origin.host == text.downcase && !origin.host.lchop("*.").includes?('*')
+      raise ArgumentError.new("Not a host: #{text.inspect}")
     end
 
     # Allows all pages of all sites. Any of them can then do in the name of a user what
@@ -96,7 +129,19 @@ module WebTransport
       return false if candidate.host.includes?('*')
       return @origins.any?(&.covers?(candidate)) if @mode.listed?
       return false unless candidate.scheme == "https" || (candidate.scheme == "http" && candidate.loopback?)
-      candidate.host == authority.downcase.sub(/:[0-9]*\z/, "")
+      candidate.host == authority.downcase.sub(/:[0-9]*\z/, "") && own_host?(candidate.host)
+    end
+
+    private def own_host?(host) : Bool
+      hosts = @hosts
+      hosts.nil? || hosts.any? { |own| OriginPolicy.covers?(own, host) }
+    end
+
+    # Whether *pattern*, which can have a wildcard, stands for *host*.
+    #
+    # :nodoc:
+    def self.covers?(pattern : String, host : String) : Bool
+      pattern.starts_with?("*.") ? host.ends_with?(pattern.lchop('*')) : host == pattern
     end
   end
 end

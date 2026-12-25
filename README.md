@@ -19,7 +19,7 @@ dependencies:
     version: ~> 1.0.0
 ```
 
-It needs Crystal 1.22 (1.22.1 to use several threads), OpenSSL and ngtcp2. How these are found or built is explained by
+It needs Crystal 1.22.1, OpenSSL and ngtcp2. How these are found or built is explained by
 [ngtcp2](https://github.com/http-cr/ngtcp2#installation).
 
 ## Usage
@@ -34,13 +34,8 @@ context.private_key = "server.key"
 # The block is called for every session that a client wants, on a fiber of its own.
 server = WebTransport::Server.new(context) do |request|
   session = request.accept
-  while stream = session.accept_stream
-    spawn do
-      IO.copy(stream, stream)
-    ensure
-      stream.close
-    end
-  end
+  # And this one for every stream that the client opens, also on a fiber of its own.
+  session.handle_streams { |stream| IO.copy(stream, stream) }
 end
 port = server.bind("localhost", 0).port
 spawn { server.listen }
@@ -89,10 +84,26 @@ WebTransport.connect("https://localhost:4433/") do |session|
 end
 ```
 
-**Closing a session ends its streams at once**, and what the other side has not read is lost. When it
-matters, wait for an answer before closing.
+**Closing a session ends its streams at once**, also those that were closed but whose data is still on its
+way, and what the other side has not read is lost. When it matters, wait for an answer before closing.
 
 ### Streams
+
+The other side gets the streams from `Session#accept_stream`, one by one. `#handle_streams` runs a block in
+a fiber for each, closes the stream afterwards, and resets it if the block raises. `#each_stream` does not
+start fibers; it is for streams that have to be handled in order:
+
+```crystal
+def log(session : WebTransport::Session, output : IO) : Nil
+  session.each_stream(:unidirectional) do |stream|
+    IO.copy(stream, output)
+    stream.close
+  end
+end
+```
+
+Better do not write such a loop yourself. A fiber started in `while stream = session.accept_stream` uses the
+variable `stream` of the loop, which has the next stream already when the fiber begins.
 
 A `Stream` is an `IO`. Every stream has to be closed. Each side can also give up one direction with a
 code, which raises an error in the other:
@@ -133,8 +144,17 @@ Browsers let every web page connect to every server. So by default **only pages 
 may use it**, and others get status 403, unless `origins` allows them. Clients that are not browsers send
 no origin, and are allowed; to know who they are is up to the application.
 
+By default the server believes any name that the client uses for it. An attacker can make a name of their
+own lead to your server (DNS rebinding), and serve a page there. The certificate prevents this, but not with
+`serverCertificateHashes`, for which it need not be for that name. So if you use these, also tell the server
+its names:
+
+```crystal
+origins = WebTransport::OriginPolicy.same_host({"example.com", "*.example.com"})
+```
+
 `Server#close` asks clients to end their sessions (`Session#draining?`), and closes those that are left
-after a while. To have sessions and ordinary requests in one server, pass a handler as `http`, or add a
+after a while. Requests that the handler has not answered by then are rejected. To have sessions and ordinary requests in one server, pass a handler as `http`, or add a
 `WebTransport::Extension` to an `HTTP3::Server`.
 
 ### Clients
@@ -147,6 +167,11 @@ chat = client.connect("/chat", protocols: {"chat-v2", "chat-v1"})
 game = client.connect("/game")
 client.close
 ```
+
+If the connection ends, the next session gets a new one. A server that has disappeared without a word is
+noticed when a session is not accepted within `connect_timeout`, or otherwise after the `idle_timeout` of
+QUIC. A server that was restarted with the same `config.http3.quic.secret` as before tells its clients at
+once that their connections are gone.
 
 The certificate of the server has to be for the host, and trusted by the system or by an
 `OpenSSL::SSL::Context::Client` of your own. With `certificate_hashes`, which are the
@@ -162,9 +187,10 @@ openssl x509 -in server.crt -outform der | openssl dgst -sha256
 ### Limits
 
 `WebTransport::Config` has all limits and timeouts, including those of HTTP/3 and QUIC below. By default
-a connection can have 16 sessions with 128 open streams of each kind in total. Streams that nobody reads
-make the sender wait. Datagrams that nobody receives are dropped, the oldest first, and
-`Session#stats` counts them.
+a connection can have 16 sessions with 128 open streams of each kind in total. A stream counts from the moment
+it is opened until it is over and `#accept_stream` has returned it, so none is ever dropped: when there are
+too many, the peer has to wait. Streams that nobody reads make their sender wait, but not others. Datagrams
+that nobody receives are dropped, the oldest first, and `Session#stats` counts them.
 
 All methods can be called from any fiber, also in parallel execution contexts.
 
@@ -175,12 +201,20 @@ speaks these, and offers both at once:
 
 | Draft | Setting | Used by |
 | --- | --- | --- |
-| [draft-ietf-webtrans-http3-02](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-02) | `0x2b603742` | Chrome, Firefox, aioquic |
-| [07](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-07) to 09 | `0xc671706a` | |
+| [draft-ietf-webtrans-http3-02](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-02) | `0x2b603742` = 1 | Chrome, Firefox, aioquic |
+| [07](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-07) to 09 | `0xc671706a` = `Config#max_sessions` | |
+
+The settings do not say exactly that, because other drafts have the same ones:
+
+* 03 to 06 use `0x2b603742`, too. Nothing was tested with these.
+* 10 to 12 use `0xc671706a`, too. **They are not supported**, although their peers see an offer. They also
+  require the transport parameter `reset_stream_at`, which this shard does not send, so peers that follow
+  these drafts can tell.
+* From 13 on the settings are different, and not sent.
 
 In December 2026, Chrome 159 and Firefox 162 speak nothing but draft 2. The newest draft was 17.
 
-**Drafts 10 and later are not supported**, and not offered. They require reliable resets
+**Drafts 10 and later** require reliable resets
 (`RESET_STREAM_AT`), which ngtcp2 1.27 does not have. Without them it is not possible either to count what
 their flow control for sessions needs.
 
@@ -200,14 +234,13 @@ What we have found about browsers:
 
 * If a stream is reset right after it was opened, the peer may never see it. That is what
   `RESET_STREAM_AT` is for.
-* Sessions of a connection share its flow control. By default, four streams full of data that is not read
-  are enough to hold up everything else that the peer sends, even its answers to requests for sessions.
-  Read all streams or stop them, raise `QUIC::Config#connection_window`, or use a connection for each
-  session.
+* Sessions of a connection share its limits. One that leaves many streams open keeps the peer from opening
+  others, also in other sessions. And data that nobody reads holds up all others when it exceeds
+  `QUIC::Config#memory_limit`. Close all streams, or use a connection for each session.
 * There is no time limit for datagrams that wait to be sent, but only for received ones. How many wait is
   limited by `QUIC::Config#datagram_send_queue`.
-* Datagrams that are lost before they get to the session, on the way or in the queues below, are not
-  counted.
+* Datagrams that are lost on the way are not counted. Those that arrive, but are dropped before they get to
+  a session, are counted for the whole connection (`Stats#connection_datagrams_dropped`).
 * `sendOrder` of browsers has no equal; there are 8 levels of priority.
 * There is no export of keying material, and no WebTransport over HTTP/2.
 
@@ -224,7 +257,7 @@ The specs need the `openssl` command. The tools test and measure more; CI runs a
 * `tools/browser.cr` uses a server in Chrome or Firefox in many ways: `browser chrome`
 * `tools/interop.sh` tests both sides against aioquic, also with what has broken servers before
 * `tools/soak.cr` looks for leaks and races while thousands of sessions come and go
-* `tools/benchmark.cr` measures speed, and what idle sessions cost
+* `tools/benchmark.cr` measures speed, and what idle sessions cost, and fails if it is far off
 
 ## Contributing
 

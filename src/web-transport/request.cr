@@ -15,11 +15,21 @@ module WebTransport
     # What the client offers to speak in the session, best first.
     getter protocols : Array(String)
 
-    @uri : URI
+    # The path, without the query.
+    getter path : String
+    @query : String
+    # Set by whoever may answer.
+    @answered = Atomic(Bool).new(false)
+
+    # Closed when it is a session, or will never be one.
+    #
+    # :nodoc:
+    getter settled = Channel(Nil).new
 
     # :nodoc:
     def initialize(@handler : Extension::Handler, @connect : HTTP3::ConnectRequest)
-      @uri = URI.parse(@connect.head.path || "/")
+      # This is not a URI: `//host` is a path like any other.
+      @path, _, @query = resource.partition('?')
       @protocols = ProtocolList.parse(headers.get?(ProtocolList::AVAILABLE).try(&.join(", ")) || "")
     end
 
@@ -28,12 +38,8 @@ module WebTransport
       @connect.head.path || "/"
     end
 
-    def path : String
-      @uri.path
-    end
-
     def query_params : URI::Params
-      @uri.query_params
+      URI::Params.parse(@query)
     end
 
     # The host and port that the client wants to talk to.
@@ -57,7 +63,16 @@ module WebTransport
 
     # Whether the request was accepted or rejected.
     def answered? : Bool
-      !@connect.response.nil?
+      @answered.get
+    end
+
+    # :nodoc:
+    def id : UInt64
+      @connect.id
+    end
+
+    private def answer : Nil
+      raise HTTP3::Error.new("The request was answered already") if @answered.swap(true)
     end
 
     # The session, if the request was accepted.
@@ -77,13 +92,14 @@ module WebTransport
     # ```
     #
     # Raises `ArgumentError` if it is not, and `HTTP3::Error` if the request was answered
-    # already.
+    # already, also by the server because it is closing.
     def accept(*, protocol : String? = nil, headers : HTTP::Headers = HTTP::Headers.new) : Session
       headers = headers.dup
       if protocol
         raise ArgumentError.new("The client does not offer #{protocol.inspect}") unless @protocols.includes?(protocol)
         headers[ProtocolList::SELECTED] = ProtocolList.format({protocol})
       end
+      answer
       headers["Sec-Webtransport-Http3-Draft"] = "draft02" if self.headers["Sec-Webtransport-Http3-Draft02"]?
       @session = @handler.start(@connect.accept(headers), protocol)
     end
@@ -93,7 +109,34 @@ module WebTransport
     # Raises `ArgumentError` if *status* is a successful one, and `HTTP3::Error` if the
     # request was answered already.
     def reject(status : HTTP::Status = HTTP::Status::FORBIDDEN, headers : HTTP::Headers = HTTP::Headers.new) : Nil
+      raise ArgumentError.new("Neither an error nor a redirection: #{status}") if status.success? || status.informational?
+      answer
       @connect.refuse(status, headers)
+    end
+
+    # Same, but does nothing if the request was answered.
+    #
+    # :nodoc:
+    def reject?(status : HTTP::Status) : Nil
+      @connect.refuse(status) unless @answered.swap(true)
+    end
+
+    # Rejects the request instead of the handler, which has not answered in time. If it is
+    # doing so now, waits for that.
+    #
+    # :nodoc:
+    def expire : Nil
+      if @answered.swap(true)
+        settled.receive?
+      else
+        begin
+          @connect.refuse(:service_unavailable)
+        ensure
+          @handler.release(id)
+        end
+      end
+    rescue error : IO::Error
+      Log.debug(exception: error) { "Cannot tell a client that the server is closing" }
     end
   end
 end

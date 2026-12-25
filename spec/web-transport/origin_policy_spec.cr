@@ -53,6 +53,45 @@ describe WebTransport::OriginPolicy do
     end
   end
 
+  describe ".same_host with the hosts of the server" do
+    policy = WebTransport::OriginPolicy.same_host({"Example.com", "*.example.org", "[::1]", "127.0.0.1"})
+
+    {
+      {"https://example.com", "example.com:4433"},
+      {"https://EXAMPLE.com:8443", "example.COM"},
+      {"https://a.b.example.org", "a.b.example.org"},
+      {"http://[::1]:3000", "[::1]:4433"},
+      {"http://127.0.0.1:3000", "127.0.0.1:4433"},
+    }.each do |origin, authority|
+      it("allows #{origin} at #{authority}") { policy.allows?(origin, authority).should be_true }
+    end
+
+    {
+      # DNS rebinding: the name of the attacker leads to this server.
+      {"https://evil.example", "evil.example:4433"},
+      {"http://localhost", "localhost:4433"},
+      # Its own names, but not the same one.
+      {"https://a.example.org", "example.com"},
+      {"https://a.example.org", "b.example.org"},
+      {"https://example.org", "example.org"},
+      {"https://.example.org", ".example.org"},
+      {"http://example.com", "example.com"},
+      {"https://www.example.com", "www.example.com"},
+    }.each do |origin, authority|
+      it("does not allow #{origin} at #{authority}") { policy.allows?(origin, authority).should be_false }
+    end
+
+    it("allows clients that are not browsers") { policy.allows?(nil, "evil.example").should be_true }
+
+    {"https://example.com", "example.com:4433", "example.com:443", "example.com/", "*", "a.*.example.com", "", "user@example.com", "*.*.example.com"}.each do |host|
+      it("does not accept #{host.inspect}") { expect_raises(ArgumentError, "Not a host") { WebTransport::OriginPolicy.same_host({host}) } }
+    end
+
+    it "does not accept an empty list" do
+      expect_raises(ArgumentError, "No hosts") { WebTransport::OriginPolicy.same_host([] of String) }
+    end
+  end
+
   describe ".new" do
     policy = WebTransport::OriginPolicy.new({"https://Example.com:443", "https://*.example.org", "http://dev.example:8080", "https://*.port.example:8443"})
 

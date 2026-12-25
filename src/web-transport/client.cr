@@ -10,8 +10,15 @@ module WebTransport
   #
   # For a single session, `WebTransport.connect` is simpler.
   #
-  # Sessions that share a connection also share its limits: one whose application does
-  # not read can hold up the others.
+  # Sessions that share a connection also share its limits. How many streams the peer may
+  # open is one of them, so a session that does not take or end its streams can hold up the
+  # others.
+  #
+  # If the connection ends, the next session gets a new one. That a server has disappeared
+  # without a word, because its machine was restarted, for example, is noticed when a
+  # session is not accepted within `Config#connect_timeout`, or otherwise after
+  # `QUIC::Config#idle_timeout`. A server that has the same `QUIC::Config#secret` as before
+  # tells its clients at once.
   #
   # ### Which servers are trusted
   #
@@ -43,8 +50,6 @@ module WebTransport
                    config : Config = Config.new)
       uri = Client.parse(url)
       @config = config.dup
-      # It also limits how long to wait for a free stream.
-      @config.http3.header_timeout = Math.min(@config.http3.header_timeout, @config.connect_timeout)
       @authority = uri.authority || ""
       @extension = Extension.new(@config)
       hashes = CertificateHashes.new(certificate_hashes)
@@ -72,9 +77,10 @@ module WebTransport
     #
     # Raises `SessionRefused` if the server does not want the session, `Error` if it does
     # not support WebTransport or allows no further session, `IO::TimeoutError` if it takes
-    # longer than `Config#connect_timeout`, `QUIC::CertificateError` if the server is not
-    # trusted, another `QUIC::ConnectionError` if there is no connection, and
-    # `Socket::Error` if the host has no address. All of them are `IO::Error`s.
+    # longer than `Config#connect_timeout`, `SessionClosed` if the client is closed
+    # meanwhile, `QUIC::CertificateError` if the server is not trusted, another
+    # `QUIC::ConnectionError` if there is no connection, and `Socket::Error` if the host
+    # has no address. All of them are `IO::Error`s.
     def connect(resource : String = "/", *, origin : String? = nil, headers : HTTP::Headers = HTTP::Headers.new,
                 protocols : Enumerable(String) = [] of String) : Session
       request(resource, origin, headers, protocols, dedicated: false)
@@ -107,11 +113,11 @@ module WebTransport
       @extension.sessions
     end
 
-    # Closes all sessions, and then the connection. The client can be used again after
-    # that.
+    # Closes all sessions, and then the connection. Whoever waits for a session gets
+    # an error. The client can be used again after that.
     def close : Nil
       WaitGroup.wait do |group|
-        sessions.each { |session| group.spawn { session.close } }
+        @extension.all_sessions.each { |session| group.spawn { session.close } }
       end
       @http3.close
     end

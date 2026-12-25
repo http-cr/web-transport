@@ -10,13 +10,8 @@ require "wait_group"
 #
 # ```
 # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
-#   session = request.accept
-#   while stream = session.accept_stream
-#     spawn do
-#       IO.copy(stream, stream)
-#     ensure
-#       stream.close
-#     end
+#   request.accept.handle_streams do |stream|
+#     IO.copy(stream, stream)
 #   end
 # end
 # server.bind("localhost", 443)

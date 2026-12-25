@@ -15,6 +15,10 @@ module WebTransport
     # How many of those were older than `Config#datagram_max_age` when it was their
     # turn.
     datagrams_expired : UInt64,
+    # How many datagrams arrived, but were dropped before they got to a session, because
+    # this side was busy, or because they were for none. Of all sessions of the
+    # connection.
+    connection_datagrams_dropped : UInt64,
     # Round-trip times and counters of the connection, which other sessions and
     # requests may use too. Nil if it never began.
     connection : QUIC::Stats?

@@ -27,6 +27,9 @@ def with_server(handler : WebTransport::Request ->, config = config(), *, origin
   listening = Channel(Nil).new
   spawn do
     server.listen
+  rescue error : QUIC::Error
+    # Some examples are over before it begins.
+    raise error unless server.closed?
   ensure
     listening.close
   end
@@ -58,17 +61,8 @@ def echo_handler : WebTransport::Request ->
       end
     rescue WebTransport::SessionClosed
     end
-    while stream = session.accept_stream
-      spawn echo(stream)
-    end
+    session.handle_streams { |stream| IO.copy(stream, stream) }
   end
-end
-
-def echo(stream) : Nil
-  IO.copy(stream, stream)
-rescue WebTransport::Error
-ensure
-  stream.close
 end
 
 def new_client(port, *, host = "127.0.0.1", config = config()) : WebTransport::Client
@@ -97,6 +91,16 @@ end
 # The next stream that the peer opened.
 def accept(session, kind = BIDI, file = __FILE__, line = __LINE__) : WebTransport::Stream
   session.accept_stream(kind, timeout: LIMIT) || fail("The session is closed", file, line)
+end
+
+# Sends *data* in a new stream, and returns the answer.
+def exchange(session, data : String) : String
+  session.open_stream do |stream|
+    stream.read_timeout = LIMIT
+    stream << data
+    stream.close_write
+    stream.gets_to_end
+  end
 end
 
 # Opens a stream on one side, and returns both ends of it.

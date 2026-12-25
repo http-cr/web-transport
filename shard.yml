@@ -7,7 +7,7 @@ description: |
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
-crystal: '>= 1.22.0'
+crystal: '>= 1.22.1'
 
 license: MIT
 

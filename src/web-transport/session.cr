@@ -9,21 +9,24 @@ module WebTransport
   # end
   # ```
   #
-  # Nothing that the peer does before the application looks is missed: streams wait for
-  # `#accept_stream`, and datagrams for `#receive_datagram`, although only a limited
-  # number.
+  # Nothing that the peer does before the application looks is missed. Streams wait for
+  # `#accept_stream`; when there are as many as the peer may have open, it has to wait.
+  # Datagrams wait for `#receive_datagram`, but if there are too many, the oldest are
+  # dropped.
   #
   # When the session is over, for whatever reason, all fibers waiting for something of
   # it wake up: `#accept_stream` and `#receive_datagram` return nil, and everything
   # else raises `SessionClosed`, whose `SessionClosed#info` is `#close_info`.
   #
-  # **Closing a session ends its streams at once**, on both sides, and what the other
-  # application has not read is lost, even if it has arrived. So when it matters, let
-  # the last word be an answer of the peer, and close after that.
+  # **Closing a session ends its streams at once**, on both sides, also those that were
+  # closed but still have data to send. What the other application has not read is lost,
+  # even if it has arrived. So when it matters, let the last word be an answer of the
+  # peer, and close after that.
   class Session
     private CLOSE_SESSION = 0x2843_u64
     private DRAIN_SESSION = 0x78ae_u64
     private CAPSULES      = {HTTP3::Capsule::DATAGRAM, CLOSE_SESSION, DRAIN_SESSION}
+    private MIN_CLEANUP   = 32
 
     # What the server has selected of the application protocols that the client
     # offers. Nil if it did not.
@@ -32,28 +35,36 @@ module WebTransport
     # :nodoc:
     getter config : Config
 
-    # Guards the streams and the close info, and is never held while waiting.
+    # Guards the streams, the close info and *begun*, and is never held while waiting.
     @mutex = Sync::Mutex.new
+    # Those that QUIC is not done with, even if the application is. Some others are left
+    # until there are *cleanup_size*.
     @streams = {} of Int64 => Stream
+    @cleanup_size = MIN_CLEANUP
     @close_info : CloseInfo?
+    # Whether both sides know that there is a session.
+    @begun : Bool
     # Closed as soon as there is close info.
-    @over = Channel(Nil).new
+    #
+    # :nodoc:
+    getter over = Channel(Nil).new
     # Closed when the peer was told, and nothing is left to do.
     @done = Channel(Nil).new
     @draining = Channel(Nil).new
+    # Streams count against the limit of the peer until they are taken from here, so they
+    # always fit.
     @incoming : {bidirectional: Channel(Stream), unidirectional: Channel(Stream)}
-    # Lets only one fiber at a time add streams to it.
-    @delivery_mutex = Sync::Mutex.new
     @datagrams : DatagramQueue
 
     @streams_opened = Atomic(UInt64).new(0)
     @streams_received = Atomic(UInt64).new(0)
     @datagrams_sent = Atomic(UInt64).new(0)
 
-    # *on_done* is called when the session has ended.
+    # *on_done* is called when the session has ended. Unless it has *begun*, which means
+    # that the server has accepted, it does so with `#start`.
     #
     # :nodoc:
-    def initialize(@connection : HTTP3::Connection, @tunnel : HTTP3::Tunnel, @config, &@on_done : Session ->)
+    def initialize(@connection : HTTP3::Connection, @tunnel : HTTP3::Tunnel, @config, *, @begun : Bool, &@on_done : Session ->)
       quic = @config.http3.quic
       @incoming = {
         bidirectional:  Channel(Stream).new(Math.max(quic.max_streams_bidi, 1)),
@@ -65,12 +76,26 @@ module WebTransport
       @tunnel.priority = HTTP3::Priority.new(0, incremental: true)
     end
 
-    # Handles what the peer does until the session is over.
+    # Handles what the peer does until the session is over. Raises `SessionClosed` if it
+    # was closed before it has begun.
     #
     # :nodoc:
     def start(@protocol : String?) : Nil
-      spawn(name: "WebTransport datagrams") { receive_datagrams }
+      @mutex.synchronize do
+        if (info = @close_info) && !@begun
+          raise SessionClosed.new(info)
+        end
+        @begun = true
+      end
+      @tunnel.on_datagram { |data| @datagrams.push(data) }
       spawn(name: "WebTransport session") { receive_capsules }
+    end
+
+    # Whether both sides know that there is a session.
+    #
+    # :nodoc:
+    def begun? : Bool
+      @mutex.synchronize { @begun }
     end
 
     # The ID, which is unique among the sessions of the connection, and the same for
@@ -99,8 +124,8 @@ module WebTransport
     def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream
       check_open
       quic = begin
-        @connection.session.open_stream?(kind) || wait_for_stream(kind, timeout)
-      rescue QUIC::ConnectionError
+        @connection.session.open_stream(kind, timeout: timeout, cancel: @over)
+      rescue QUIC::ConnectionError | QUIC::Cancelled
         raise SessionClosed.new(wait_closed)
       end
       stream = Stream.new(self, quic)
@@ -130,48 +155,26 @@ module WebTransport
       end
     end
 
-    # Waits in another fiber, because the session can end before the connection.
-    private def wait_for_stream(kind, timeout) : QUIC::Stream
-      result = Channel(QUIC::Stream | Exception).new
-      spawn(name: "WebTransport open") do
-        stream = begin
-          @connection.session.open_stream(kind, timeout: timeout)
-        rescue error : IO::Error
-          error
-        end
-        begin
-          result.send(stream)
-        rescue Channel::ClosedError
-          stream.close if stream.is_a?(QUIC::Stream)
-        end
-      end
-      select
-      when stream = result.receive
-        stream.is_a?(Exception) ? raise stream : stream
-      when @over.receive?
-        result.close
-        raise SessionClosed.new(wait_closed)
-      end
-    end
-
     # Waits until the peer opens a stream of this *kind*, and returns it. Returns nil
     # when the session is over.
     #
-    # Streams that are not accepted make the peer wait when it has as many open as it
-    # may. Those that it has reset do not count for that, and some of them may never be
-    # returned.
+    # Streams that are not accepted count as open, even if the peer has closed or reset
+    # them, so it has to wait when there are too many.
     #
     # Raises `IO::TimeoutError` if nothing happens within *timeout*.
     #
     # ```
-    # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
-    #   session = request.accept
-    #   while stream = session.accept_stream(:unidirectional)
-    #     puts stream.gets_to_end
-    #     stream.close
-    #   end
+    # WebTransport.connect("https://localhost:4433/") do |session|
+    #   session.open_stream(:unidirectional) { |stream| stream << "one way" }
+    #   stream = session.accept_stream(:unidirectional, timeout: 5.seconds)
+    #   stream.try(&.gets_to_end) # => "one way"
+    #   stream.try(&.close)
     # end
     # ```
+    #
+    # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
+    # variable that is assigned in a loop is the same one every time, so if a fiber
+    # started there uses it, it may get the stream of a later round.
     def accept_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream?
       queue = incoming(kind)
       stream = if timeout
@@ -185,7 +188,63 @@ module WebTransport
                  queue.receive?
                end
       # The others were closed.
-      stream unless closed?
+      return if stream.nil? || closed?
+      stream.release
+      stream
+    end
+
+    # Calls the block with every stream of this *kind* that the peer opens, until the
+    # session is over. The next one has to wait until the block returns.
+    #
+    # ```
+    # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
+    #   request.accept.each_stream(:unidirectional) do |stream|
+    #     puts stream.gets_to_end
+    #     stream.close
+    #   end
+    # end
+    # ```
+    def each_stream(kind : StreamKind = StreamKind::Bidirectional, & : Stream ->) : Nil
+      while stream = accept_stream(kind)
+        yield stream
+      end
+    end
+
+    # Calls the block with every stream of this *kind* that the peer opens, each in a
+    # fiber of its own, and closes the stream afterwards. Returns when the session is over
+    # and all blocks have returned.
+    #
+    # If the block raises, the stream is reset, and the peer asked to stop, with
+    # *error_code*. That is all that happens after an `IO::Error`, because peers can give
+    # up streams at any time; other errors are logged.
+    #
+    # ```
+    # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
+    #   request.accept.handle_streams do |stream|
+    #     IO.copy(stream, stream)
+    #   end
+    # end
+    # ```
+    def handle_streams(kind : StreamKind = StreamKind::Bidirectional, *, error_code : UInt32 = 0_u32, &block : Stream ->) : Nil
+      WaitGroup.wait do |group|
+        each_stream(kind) do |stream|
+          group.spawn(name: "WebTransport stream") { handle(stream, error_code, block) }
+        end
+      end
+    end
+
+    private def handle(stream, error_code, block) : Nil
+      block.call(stream)
+    rescue error
+      if error.is_a?(IO::Error)
+        Log.debug(exception: error) { "Giving up #{stream.inspect}" }
+      else
+        Log.error(exception: error) { "Unhandled exception in the handler of #{stream.inspect}" }
+      end
+      stream.reset(error_code) if stream.writable?
+      stream.stop_sending(error_code) if stream.readable?
+    ensure
+      stream.close
     end
 
     private def incoming(kind) : Channel(Stream)
@@ -200,55 +259,27 @@ module WebTransport
       stream = Stream.new(self, quic)
       return false unless register(stream)
       @streams_received.add(1)
-      queue = incoming(quic.kind)
-      @delivery_mutex.synchronize do
-        next if enqueue(queue, stream)
-        remove_withdrawn(queue)
-        stream.close unless enqueue(queue, stream)
-      end
+      incoming(quic.kind).send(stream)
       true
     rescue Channel::ClosedError
       # Ended together with all others.
       true
     end
 
-    private def enqueue(queue, stream) : Bool
-      select
-      when queue.send(stream)
-        true
-      else
-        false
-      end
-    end
-
-    # The peer cannot have more streams open than fit, but those that it has reset do not
-    # count, although nobody has looked at them yet.
-    private def remove_withdrawn(queue) : Nil
-      kept = [] of Stream
-      loop do
-        select
-        when stream = queue.receive?
-          break unless stream
-          stream.withdrawn? ? stream.close : kept << stream
-        else
-          break
-        end
-      end
-      kept.each { |stream| enqueue(queue, stream) }
-    end
-
     # Returns false if the session is over.
     private def register(stream) : Bool
       @mutex.synchronize do
         next false if @close_info
+        forget_finished if @streams.size >= @cleanup_size
         @streams[stream.id] = stream
         true
       end
     end
 
-    # :nodoc:
-    def forget(stream : Stream) : Nil
-      @mutex.synchronize { @streams.delete(stream.id) }
+    # Looking at all of them is worth it only after their number has doubled.
+    private def forget_finished : Nil
+      @streams.reject! { |_, stream| stream.finished? }
+      @cleanup_size = Math.max(@streams.size * 2, MIN_CLEANUP)
     end
 
     # Datagrams
@@ -262,11 +293,12 @@ module WebTransport
     # Queues a datagram, which may arrive or not, and in any order. Waits while many
     # others were not sent yet, see `Config#http3`.
     #
-    # Raises `DatagramError` if *data* is larger than `#max_datagram_size`, and
-    # `SessionClosed` if the session is over.
-    def send_datagram(data : Bytes) : Nil
+    # Raises `DatagramError` if *data* is larger than `#max_datagram_size`,
+    # `SessionClosed` if the session is over, and `IO::TimeoutError` if it has to wait for
+    # longer than *timeout*.
+    def send_datagram(data : Bytes, *, timeout : Time::Span? = nil) : Nil
       send(data) do
-        @tunnel.send_datagram(data)
+        @tunnel.send_datagram(data, timeout: timeout)
         true
       end
     end
@@ -302,12 +334,6 @@ module WebTransport
     # Raises `IO::TimeoutError` if nothing arrives within *timeout*.
     def receive_datagram(timeout : Time::Span? = nil) : Bytes?
       @datagrams.shift(timeout)
-    end
-
-    private def receive_datagrams : Nil
-      while data = @tunnel.receive_datagram
-        @datagrams.push(data)
-      end
     end
 
     # The end
@@ -363,7 +389,8 @@ module WebTransport
     # Returns when the peer has confirmed this, or after `Config#close_timeout`.
     def close(code : UInt32 = 0_u32, reason : String = "") : Nil
       info = CloseInfo.new(code, reason, local: true)
-      finish(info) do
+      finish(info) do |begun|
+        next cancel(HTTP3::ErrorCode::RequestCancelled) unless begun
         write_capsule(CLOSE_SESSION, info.to_slice)
         @tunnel.close_write
       rescue IO::Error
@@ -384,7 +411,14 @@ module WebTransport
       wait_done
     end
 
-    # Ends a session that never started.
+    # Ends a session that has not begun.
+    private def cancel(code) : Nil
+      @tunnel.reset(code)
+      @tunnel.stop_sending(code)
+      conclude
+    end
+
+    # Ends a session that never began.
     #
     # :nodoc:
     def discard(error : Exception, code : HTTP3::ErrorCode | UInt64) : Nil
@@ -418,15 +452,19 @@ module WebTransport
     end
 
     # Makes the application see that the session is over, and runs the block, which
-    # tells the peer. Only the first call has an effect.
-    private def finish(info : CloseInfo, &) : Nil
+    # tells the peer. It gets whether the session had begun. Only the first call has an
+    # effect.
+    private def finish(info : CloseInfo, & : Bool ->) : Nil
+      begun = false
       streams = @mutex.synchronize do
         return if @close_info
         @close_info = info
+        begun = @begun
         @streams.values.tap { @streams.clear }
       end
       @over.close
-      yield
+      @tunnel.close_datagrams
+      yield begun
     ensure
       if streams
         @incoming.each_value(&.close)
@@ -495,6 +533,7 @@ module WebTransport
         datagrams_received: @datagrams.received,
         datagrams_dropped: @datagrams.dropped,
         datagrams_expired: @datagrams.expired,
+        connection_datagrams_dropped: @connection.dropped_datagrams,
         connection: @connection.session.stats)
     end
 

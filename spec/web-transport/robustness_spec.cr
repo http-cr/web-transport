@@ -37,7 +37,9 @@ describe "robustness" do
   end
 
   it "holds a limited amount of streams that nobody reads" do
+    # The least that a connection can have is its window.
     server_config = config do |config|
+      config.http3.quic.memory_limit = 0
       config.http3.quic.connection_window = 500_000
       config.http3.quic.max_connection_window = 500_000
     end
@@ -60,6 +62,42 @@ describe "robustness" do
       total.should be < 500_000 + 20 * 100_000 + 1
       (memory - before).should be < 8_000_000
       server.closed?.should be_false
+    end
+  end
+
+  it "lets others go on beside any number of streams that nobody reads" do
+    server_config = config(&.http3.quic.connection_window=(500_000))
+    sessions = Channel(WebTransport::Session).new(1)
+    handler = handler do |request|
+      session = request.accept
+      next session.handle_streams { |stream| IO.copy(stream, stream) } unless request.path == "/idle"
+      sessions.send(session)
+      session.wait_closed
+    end
+    with_server(handler, server_config) do |port|
+      client = new_client(port)
+      idle, busy = client.connect("/idle"), client.connect("/busy")
+      # Many times the window of the connection.
+      20.times do
+        idle.open_stream do |stream|
+          stream.write_timeout = LIMIT
+          stream.write(Bytes.new(200_000))
+        end
+      end
+      exchange(busy, "x" * 100_000).bytesize.should eq 100_000
+      session = receive(sessions)
+      20.times { accept(session).getb_to_end.size.should eq 200_000 }
+      client.close
+    end
+  end
+
+  it "keeps all streams of a peer that may open many" do
+    server_config = config(&.http3.quic.max_streams_bidi=(2000))
+    with_session(server_config) do |client, server|
+      WaitGroup.wait do |group|
+        1500.times { |index| group.spawn { client.open_stream(timeout: LIMIT, &.<<(index)) } }
+      end
+      Array.new(1500) { accept(server).gets_to_end.to_i }.sort!.should eq (0...1500).to_a
     end
   end
 

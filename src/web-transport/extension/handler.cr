@@ -18,8 +18,9 @@ module WebTransport
       # How many sessions to remember after their end.
       private MAX_ENDED = 256
 
-      # The value is nil while the application, or the server, has not decided.
-      @sessions = {} of UInt64 => Session?
+      # What requests have become: sessions, or for servers, requests that the application
+      # has not decided about.
+      @entries = {} of UInt64 => Session | Request
       @ended = Deque(UInt64).new
       @early = [] of EarlyStream
       # Guards all of the above, and is never held while waiting.
@@ -32,8 +33,14 @@ module WebTransport
         @extension.config
       end
 
+      # The sessions that are not over.
       def sessions : Array(Session)
-        @mutex.synchronize { @sessions.values.compact }
+        entries.compact_map { |entry| entry if entry.is_a?(Session) && entry.begun? }
+      end
+
+      # The sessions, and the requests that may become one.
+      def entries : Array(Session | Request)
+        @mutex.synchronize { @entries.values }
       end
 
       # Checks that the peer supports WebTransport. Raises `Error` if not.
@@ -54,22 +61,22 @@ module WebTransport
         rescue error : Error | IO::TimeoutError
           raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "Request without WebTransport", cause: error)
         end
-        reserve(request.id)
+        origins = request.headers.get?("Origin") || [] of String
+        allowed = origins.size <= 1 && @extension.origins.allows?(origins.first?, request.head.authority)
+        question = Request.new(self, request)
+        reserve(question)
         begin
-          origins = request.headers.get?("Origin") || [] of String
-          allowed = origins.size <= 1 && @extension.origins.allows?(origins.first?, request.head.authority)
-          return request.refuse(:forbidden) unless allowed
-          handle(Request.new(self, request))
+          allowed ? handle(question) : question.reject(:forbidden)
         ensure
           # Unless there was a session, which does this itself.
           release(request.id)
         end
       end
 
-      private def reserve(id) : Nil
+      private def reserve(request : Request) : Nil
         reserved = @mutex.synchronize do
-          next false if @extension.closing? || @sessions.size >= config.max_sessions
-          @sessions[id] = nil
+          next false if @extension.closing? || @entries.size >= config.max_sessions
+          @entries[request.id] = request
           true
         end
         raise HTTP3::StreamError.new(HTTP3::ErrorCode::RequestRejected, "Too many sessions") unless reserved
@@ -79,9 +86,9 @@ module WebTransport
         @extension.handler.try(&.call(request))
         if session = request.session
           session.close
-        elsif !request.answered?
+        else
           # There is nothing for WebTransport at this path.
-          request.reject(:method_not_allowed)
+          request.reject?(:method_not_allowed)
         end
       rescue error
         if error.is_a?(IO::Error)
@@ -91,8 +98,8 @@ module WebTransport
         end
         if session = request.session
           session.fail(error, HTTP3::ErrorCode::InternalError)
-        elsif !request.answered?
-          request.reject(:internal_server_error)
+        else
+          request.reject?(:internal_server_error)
         end
       end
 
@@ -100,7 +107,7 @@ module WebTransport
 
       # Makes *tunnel* a session that has begun.
       def start(tunnel : HTTP3::Tunnel, protocol : String?) : Session
-        session = Session.new(@connection, tunnel, config) { |ended| release(ended.id) }
+        session = Session.new(@connection, tunnel, config, begun: true) { |ended| release(ended.id) }
         register(session)
         session.start(protocol)
         session
@@ -109,7 +116,8 @@ module WebTransport
       # Gives *session* the streams that have waited for it, and all others to come.
       def register(session : Session) : Nil
         early = @mutex.synchronize do
-          @sessions[session.id] = session
+          settle(@entries[session.id]?)
+          @entries[session.id] = session
           take_early(session.id)
         end
         early.each do |entry|
@@ -121,8 +129,8 @@ module WebTransport
       # Forgets a session.
       def release(id : UInt64) : Nil
         early = @mutex.synchronize do
-          return unless @sessions.has_key?(id)
-          @sessions.delete(id)
+          return unless entry = @entries.delete(id)
+          settle(entry)
           @ended.shift if @ended.size >= MAX_ENDED
           @ended.push(id)
           take_early(id)
@@ -131,6 +139,10 @@ module WebTransport
           entry.decided.close
           Stream.refuse(entry.stream, ErrorCode::SESSION_GONE)
         end
+      end
+
+      private def settle(entry) : Nil
+        entry.settled.close if entry.is_a?(Request)
       end
 
       # Called with the lock held.
@@ -150,8 +162,8 @@ module WebTransport
 
         early = nil
         session, code = @mutex.synchronize do
-          known = @sessions[id]?
-          next {known, nil} if known
+          known = @entries[id]?
+          next {known, nil} if known.is_a?(Session)
           next {nil, ErrorCode::SESSION_GONE} if @ended.includes?(id)
           next {nil, ErrorCode::BUFFERED_STREAM_REJECTED} if @early.size >= config.early_streams || @connection.closed?
           early = EarlyStream.new(id, stream).tap { |entry| @early << entry }
@@ -181,7 +193,7 @@ module WebTransport
         end
         rejected = @mutex.synchronize do
           # The request is there, but the application needs time to decide.
-          next false if @sessions.has_key?(entry.id)
+          next false if @entries.has_key?(entry.id)
           !@early.delete(entry).nil?
         end
         Stream.refuse(entry.stream, ErrorCode::BUFFERED_STREAM_REJECTED) if rejected
@@ -192,9 +204,13 @@ module WebTransport
       end
 
       def connection_closed(reason : QUIC::CloseReason) : Nil
-        early = @mutex.synchronize { @early.tap { @early = [] of EarlyStream } }
-        early.each(&.decided.close)
+        # Before anything is settled, so that nobody looks at it again.
         @extension.detach(self)
+        early = @mutex.synchronize do
+          @entries.each_value { |entry| settle(entry) }
+          @early.tap { @early = [] of EarlyStream }
+        end
+        early.each(&.decided.close)
       end
 
       # Clients
@@ -203,29 +219,49 @@ module WebTransport
       # connection ends together with it.
       def connect(authority : String, resource : String, headers : HTTP::Headers, protocols : Enumerable(String), deadline : Time::Instant,
                   dedicated : Bool) : Session
-        check_peer(left(deadline))
         connection = @connection.as(HTTP3::ClientConnection)
-        settings = connection.peer_settings
-        limit = settings[MAX_SESSIONS]?
-        if limit && limit > 0
-          raise Error.new("The server allows only #{limit} sessions at a time") if sessions.size >= limit
-        else
-          headers["Sec-Webtransport-Http3-Draft02"] = "1"
+        # Draft 2 has no other setting.
+        draft_2 = false
+        giving_up_silent(connection) do
+          check_peer(left(deadline))
+          settings = connection.peer_settings
+          draft_2 = settings[ENABLED]? == 1
+          limit = settings[MAX_SESSIONS]?
+          if limit && limit > 0
+            # Also counts those that the server has not accepted yet.
+            raise Error.new("The server allows only #{limit} sessions at a time") if entries.size >= limit
+          else
+            headers["Sec-Webtransport-Http3-Draft02"] = "1"
+          end
         end
-        tunnel = connection.connect(PROTOCOL, authority: authority, path: resource, headers: headers)
-        session = Session.new(connection, tunnel, config) do |ended|
+        tunnel = connection.connect(PROTOCOL, authority: authority, path: resource, headers: headers, check_settings: !draft_2, timeout: left(deadline))
+        session = Session.new(connection, tunnel, config, begun: false) do |ended|
           release(ended.id)
           connection.close if dedicated
         end
         # The server can open streams before its answer arrives.
         register(session)
         begin
-          session.start(await_answer(tunnel, protocols, deadline))
+          session.start(giving_up_silent(connection) { await_answer(tunnel, protocols, deadline) })
         rescue error
+          # Unless somebody has closed the client meanwhile.
+          info = session.close_info
           session.discard(error, error.is_a?(UnknownProtocol) ? ErrorCode::ALPN_ERROR : HTTP3::ErrorCode::RequestCancelled.value)
-          raise error
+          raise info ? SessionClosed.new(info) : error
         end
         session
+      end
+
+      # Runs the block, which waits for the server. If it takes too long, and nothing at all
+      # was heard of the server meanwhile, the next session gets another connection.
+      private def giving_up_silent(connection, &)
+        start = Time.instant
+        begin
+          yield
+        rescue error : IO::TimeoutError
+          connection.retire if connection.session.silent_since?(start)
+          raise error
+        end
       end
 
       private class UnknownProtocol < Error

@@ -24,8 +24,10 @@ module WebTransport
     #
     # * `QUIC::Config#max_streams_bidi` and `#max_streams_uni` are how many streams
     #   the peer may have open, in all sessions of a connection.
-    # * `QUIC::Config#stream_window` and `#connection_window` are how much it may
-    #   send before the application reads.
+    # * `QUIC::Config#stream_window` is how much of a stream it may send before the
+    #   application reads.
+    # * `QUIC::Config#memory_limit` is how much all connections together may use for data
+    #   of streams.
     # * `QUIC::Config#datagram_send_queue` is how many datagrams can wait to be sent
     #   before `Session#send_datagram` does.
     getter http3 : HTTP3::Config

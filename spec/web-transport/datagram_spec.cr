@@ -35,6 +35,22 @@ describe "datagrams" do
     end
   end
 
+  it "for sessions that are over are counted for the connection" do
+    with_server(idle_handler) do |port, server|
+      Raw::Client.open(port) do |client|
+        first = client.connect
+        client.connect
+        first.close_write
+        eventually { server.sessions.size == 1 }
+        stats = -> { server.sessions.first.stats }
+        stats.call.connection_datagrams_dropped.should eq 0
+        client.datagram(0, "late")
+        eventually { stats.call.connection_datagrams_dropped == 1 }
+        stats.call.datagrams_received.should eq 0
+      end
+    end
+  end
+
   it "make senders wait instead of being lost before they are sent" do
     client_config = config(&.http3.quic.datagram_send_queue=(2))
     with_session(client_config: client_config) do |client, server|

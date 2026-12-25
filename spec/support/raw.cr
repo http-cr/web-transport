@@ -99,8 +99,8 @@ module Raw
   class Client
     getter session : QUIC::Session
 
-    def self.open(port, *, settings = SETTINGS, &)
-      client = new(port, settings)
+    def self.open(port, *, settings = SETTINGS, quic = QUIC::Config.new, &)
+      client = new(port, settings, quic)
       begin
         yield client
       ensure
@@ -108,8 +108,8 @@ module Raw
       end
     end
 
-    def initialize(port, settings = SETTINGS)
-      @session = QUIC::Client.new(alpn: {"h3"}, tls: Fixtures.client_context).connect("127.0.0.1", port)
+    def initialize(port, settings = SETTINGS, quic = QUIC::Config.new)
+      @session = QUIC::Client.new(alpn: {"h3"}, tls: Fixtures.client_context, config: quic).connect("127.0.0.1", port)
       control = @session.open_stream(:unidirectional)
       control.write(Raw.join(Raw.varint(0), Raw.settings(settings)))
     end
@@ -131,6 +131,17 @@ module Raw
     # A stream of a session.
     def stream(id, kind = BIDI, content = "") : QUIC::Stream
       open(kind, Raw.join(Raw.varint(kind.bidirectional? ? 0x41 : 0x54), Raw.varint(id), content.to_slice))
+    end
+
+    # The next unidirectional stream of the server that has this *type*, after the ID.
+    def accept(type) : QUIC::Stream
+      while stream = @session.accept_stream(LIMIT)
+        stream.read_timeout = LIMIT
+        next if stream.bidirectional? || HTTP3::Varint.read(stream) != type
+        HTTP3::Varint.read(stream)
+        return stream
+      end
+      fail "The connection is closed"
     end
 
     def datagram(id, content : String) : Nil

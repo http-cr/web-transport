@@ -24,23 +24,11 @@ module WebTransport
   # over; data that was not read before is lost then. And both raise
   # `IO::TimeoutError` after `#read_timeout` or `#write_timeout`.
   class Stream < IO
-    # The directions that are not over.
-    @[Flags]
-    private enum Directions : UInt8
-      Read
-      Write
-    end
-
     getter session : Session
     @quic : QUIC::Stream
-    @open : Atomic(Directions)
 
     # :nodoc:
     def initialize(@session, @quic)
-      open = Directions::None
-      open |= Directions::Read if @quic.readable?
-      open |= Directions::Write if @quic.writable?
-      @open = Atomic(Directions).new(open)
     end
 
     # The ID, which is unique in the connection, and the same for both sides.
@@ -70,21 +58,19 @@ module WebTransport
     # Waits for data, and reads as much as there is and fits into *slice*. Returns 0 at
     # the end of the stream.
     def read(slice : Bytes) : Int32
-      translate { @quic.read(slice) }.tap do |size|
-        finish(Directions::Read) if size == 0 && !slice.empty?
-      end
+      translate(read_timeout) { @quic.read(slice) }
     end
 
     # Waits for data, and returns some of it without removing it from the stream. Empty
     # at the end of the stream.
     def peek : Bytes
-      translate { @quic.peek }.tap { |data| finish(Directions::Read) if data.empty? }
+      translate(read_timeout) { @quic.peek }
     end
 
     # Copies *slice*, to be sent as soon as possible. Waits while
-    # `QUIC::Config#send_buffer_size` bytes are not acknowledged by the peer.
+    # `QUIC::Config#send_buffer_size` bytes could not be sent yet.
     def write(slice : Bytes) : Nil
-      translate { @quic.write(slice) }
+      translate(write_timeout) { @quic.write(slice) }
     end
 
     # Does nothing: written data is sent without it.
@@ -95,7 +81,6 @@ module WebTransport
     # still be read. Does nothing if this side has ended already.
     def close_write : Nil
       @quic.close_write
-      finish(Directions::Write)
     end
 
     # Gives up sending, and forgets data that was not sent yet. The application of the
@@ -106,7 +91,6 @@ module WebTransport
     # that there was one.
     def reset(code : UInt32 = 0_u32) : Nil
       @quic.reset(ErrorCode.to_http3(code))
-      finish(Directions::Write)
     end
 
     # Asks the peer to stop sending, and forgets data that was not read yet. The
@@ -114,7 +98,6 @@ module WebTransport
     # nothing at all if everything was received already.
     def stop_sending(code : UInt32 = 0_u32) : Nil
       @quic.stop_sending(ErrorCode.to_http3(code))
-      finish(Directions::Read)
     end
 
     # Closes the stream in both directions. Data written before is still delivered,
@@ -125,7 +108,19 @@ module WebTransport
     def close : Nil
       @quic.stop_sending(ErrorCode.to_http3(0_u32)) if @quic.readable? && !@quic.closed?
       @quic.close
-      finish(Directions::All)
+    end
+
+    # Waits until the stream is over in both directions: until the peer has received
+    # everything that was written, including the end, and this side everything of the peer.
+    # After `#close`, it returns when the peer has what was written, although maybe not its
+    # application.
+    #
+    # This also tells when there is no point in going on. Raises `StreamReset` if the peer
+    # gives up sending, `StopSending` if it does not want to receive any more,
+    # `SessionClosed` if the session ends before, and `IO::TimeoutError` if nothing of
+    # this happens within *timeout*.
+    def wait_closed(timeout : Time::Span? = nil) : Nil
+      translate(timeout) { @quic.wait_closed(timeout, cancel: @session.over) }
     end
 
     def inspect(io : IO) : Nil
@@ -146,28 +141,29 @@ module WebTransport
       stream.close
     end
 
-    # Whether nobody can want it any more, because the peer took it back.
+    # Lets the peer open another stream when this one is over.
     #
     # :nodoc:
-    def withdrawn? : Bool
-      !@quic.reset_code.nil?
+    def release : Nil
+      @quic.release
     end
 
-    # The session has to know streams only until they are over.
-    private def finish(directions : Directions) : Nil
-      before = @open.and(~directions)
-      @session.forget(self) if (before & ~directions).none? && !before.none?
+    # Whether there is nothing left that the end of the session could change.
+    #
+    # :nodoc:
+    def finished? : Bool
+      @quic.finished?
     end
 
-    private def translate(&)
+    # *timeout* is how long the block may wait, if it is limited.
+    private def translate(timeout, &)
+      deadline = Time.instant + timeout if timeout
       yield
     rescue error : QUIC::StreamReset
-      finish(Directions::Read)
-      check_session(error.code)
+      check_session(error.code, deadline)
       raise StreamReset.new(error.code)
     rescue error : QUIC::StopSending
-      finish(Directions::Write)
-      check_session(error.code)
+      check_session(error.code, deadline)
       raise StopSending.new(error.code)
     rescue error : QUIC::ConnectionError
       # The session knows whether the peer had closed it before.
@@ -180,10 +176,12 @@ module WebTransport
     end
 
     # The peer ends all streams when it closes the session. That can arrive before the
-    # reason does.
-    private def check_session(code) : Nil
+    # reason does, for which this waits a little, but not beyond *deadline*.
+    private def check_session(code, deadline) : Nil
       return unless code == ErrorCode::SESSION_GONE
-      raise SessionClosed.new(@session.wait_closed(@session.config.close_timeout))
+      timeout = @session.config.close_timeout
+      timeout = Math.min(timeout, Math.max(deadline - Time.instant, Time::Span::ZERO)) if deadline
+      raise SessionClosed.new(@session.wait_closed(timeout))
     rescue IO::TimeoutError
     end
   end

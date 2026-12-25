@@ -42,6 +42,30 @@ describe WebTransport::Server do
     end
   end
 
+  {
+    "//evil/admin"          => {"//evil/admin", nil},
+    "//h:99999999999/x?a=1" => {"//h:99999999999/x", "1"},
+    "//["                   => {"//[", nil},
+    "/x:y?a=b?c"            => {"/x:y", "b?c"},
+    "/?"                    => {"/", nil},
+    "///x//y"               => {"///x//y", nil},
+  }.each do |resource, (path, param)|
+    it "does not take the path for a URL: #{resource}" do
+      requests = Channel(WebTransport::Request).new(1)
+      handler = handler do |request|
+        requests.send(request)
+        request.accept.wait_closed
+      end
+      with_server(handler) do |port|
+        Raw::Client.open(port) do |client|
+          client.connect(path: resource)
+          request = receive(requests)
+          {request.resource, request.path, request.query_params["a"]?}.should eq({resource, path, param})
+        end
+      end
+    end
+  end
+
   it "ends the session when the handler returns" do
     sessions = Channel(WebTransport::Session).new(1)
     handler = handler do |request|
@@ -299,6 +323,82 @@ describe WebTransport::Server do
         server.sessions.should be_empty
         server.close
       end
+    end
+
+    # Runs the block with a client and the server, whose handler has got its request, but
+    # waits for the gate.
+    with_request = ->(use : WebTransport::Request ->, block : Channel(WebTransport::Session | Exception), WebTransport::Server, Channel(Nil) ->) do
+      requests, gate = Channel(Nil).new(1), Channel(Nil).new
+      handler = handler do |request|
+        requests.send(nil)
+        gate.receive?
+        use.call(request)
+      end
+      with_server(handler) do |port, server|
+        result = in_fiber { connect(port) }
+        receive(requests)
+        block.call(result, server, gate)
+      ensure
+        gate.close
+      end
+      expect_no_fibers
+    end
+
+    it "lets requests be accepted that are waiting, and tells them to end" do
+      with_request.call(->(request : WebTransport::Request) { request.accept.wait_closed; nil }, ->(result : Channel(WebTransport::Session | Exception), server : WebTransport::Server, gate : Channel(Nil)) do
+        closing = in_fiber { server.close(LIMIT) }
+        eventually { server.closed? }
+        gate.close
+        session = receive(result).should be_a WebTransport::Session
+        session.wait_draining(LIMIT).should be_true
+        session.closed?.should be_false
+        session.close
+        receive(closing).should be_nil
+      end)
+    end
+
+    it "closes sessions that were accepted meanwhile in time, with the code and reason" do
+      with_request.call(->(request : WebTransport::Request) { request.accept.wait_closed; nil }, ->(result : Channel(WebTransport::Session | Exception), server : WebTransport::Server, gate : Channel(Nil)) do
+        closing = in_fiber { server.close(1.second, code: 99_u32, reason: "maintenance") }
+        eventually { server.closed? }
+        gate.close
+        session = receive(result).should be_a WebTransport::Session
+        info = session.wait_closed(LIMIT)
+        {info.code, info.reason, info.error}.should eq({99_u32, "maintenance", nil})
+        receive(closing).should be_nil
+      end)
+    end
+
+    it "waits for requests that are rejected" do
+      with_request.call(->(request : WebTransport::Request) { request.reject(:conflict) }, ->(result : Channel(WebTransport::Session | Exception), server : WebTransport::Server, gate : Channel(Nil)) do
+        closing = in_fiber { server.close(LIMIT) }
+        eventually { server.closed? }
+        gate.close
+        receive(result).should(be_a(WebTransport::SessionRefused)).status.should eq HTTP::Status::CONFLICT
+        receive(closing).should be_nil
+      end)
+    end
+
+    it "rejects requests that are not answered in time" do
+      errors = Channel(Exception).new(1)
+      with_request.call(->(request : WebTransport::Request) { errors.send(error_of { request.accept }) }, ->(result : Channel(WebTransport::Session | Exception), server : WebTransport::Server, gate : Channel(Nil)) do
+        closing = in_fiber { server.close(Time::Span::ZERO) }
+        receive(result).should(be_a(WebTransport::SessionRefused)).status.should eq HTTP::Status::SERVICE_UNAVAILABLE
+        gate.close
+        receive(errors).should be_a HTTP3::Error
+        receive(closing).should be_nil
+      end)
+    end
+
+    it "does not wait forever for handlers that do not return" do
+      gate = Channel(Nil).new
+      with_server(handler { |request| request.accept; gate.receive? }, config(&.close_timeout=(100.milliseconds))) do |port, server|
+        session = connect(port)
+        server.close(Time::Span::ZERO, code: 4_u32)
+        session.wait_closed(LIMIT).code.should eq 4
+        gate.close
+      end
+      expect_no_fibers
     end
   end
 
