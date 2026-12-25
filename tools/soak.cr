@@ -230,8 +230,11 @@ class Soak
     client.connect("/bytes?size=#{LARGE}") do |session|
       check "large download", session.accept_stream(:unidirectional, timeout: LIMIT).try { |stream| Service.digest(stream) } == Service.digest(LARGE)
     end
-    Array.new(10) { client.connect("/bytes?size=#{LARGE}") }.each(&.close)
+    # Each with a connection of its own, since unread data would hold up the others.
+    unread = Array.new(10) { self.client }
+    unread.each(&.connect("/bytes?size=#{LARGE}"))
     finished.close
+    unread.each(&.close)
     client.close
     settle
     most - before

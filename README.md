@@ -200,8 +200,10 @@ What we have found about browsers:
 
 * If a stream is reset right after it was opened, the peer may never see it. That is what
   `RESET_STREAM_AT` is for.
-* Sessions of a connection share its flow control. One whose streams are not read can hold up the
-  others; use several connections if they do not trust each other.
+* Sessions of a connection share its flow control. By default, four streams full of data that is not read
+  are enough to hold up everything else that the peer sends, even its answers to requests for sessions.
+  Read all streams or stop them, raise `QUIC::Config#connection_window`, or use a connection for each
+  session.
 * There is no time limit for datagrams that wait to be sent, but only for received ones. How many wait is
   limited by `QUIC::Config#datagram_send_queue`.
 * Datagrams that are lost before they get to the session, on the way or in the queues below, are not
