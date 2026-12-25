@@ -134,6 +134,41 @@ describe "robustness" do
     end
   end
 
+  it "keeps nothing of streams that are over while the session goes on" do
+    with_session do |client, server|
+      growth = Array.new(3) do
+        before = memory
+        3000.times do
+          near, far = stream_pair(client, server)
+          {near, far}.each(&.close_write)
+          {near, far}.each(&.skip_to_end)
+        end
+        memory - before
+      end
+      growth.min.should be < 3000 * 200
+    end
+  end
+
+  it "keeps nothing of connections that are over" do
+    with_server(idle_handler) do |port|
+      client = new_client(port)
+      use = -> do
+        200.times do
+          client.connect(&.id)
+          client.close
+        end
+        eventually { stack_fibers.none?(&.starts_with?("QUIC::Session")) }
+      end
+      use.call
+      growth = Array.new(3) do
+        before = memory
+        use.call
+        memory - before
+      end
+      growth.min.should be < 200 * 10_000
+    end
+  end
+
   it "keeps nothing of sessions and connections that are over" do
     with_server(echo_handler) do |port, server|
       client = new_client(port)
@@ -145,6 +180,7 @@ describe "robustness" do
             session.send_datagram("x".to_slice)
           end
         end
+        client.close
         Raw::Client.open(port) do |raw|
           raw.connect
           raw.stream(0)
@@ -154,11 +190,13 @@ describe "robustness" do
         nil
       end
       20.times { use.call }
-      before = memory
-      60.times { use.call }
-      # Buffers that are used again make up for some of it.
-      (memory - before).should be < 600 * 10_000
-      client.close
+      # Pools of buffers can grow once, but a leak shows every time.
+      growth = Array.new(3) do
+        before = memory
+        20.times { use.call }
+        memory - before
+      end
+      growth.min.should be < 200 * 10_000
     end
     expect_no_fibers
   end

@@ -144,12 +144,18 @@ module Raw
   end
 
   # Runs the block with the port of a server that has *settings*, and calls *handler* with
-  # the connection.
-  def self.serve(handler : QUIC::Session ->, *, settings = SETTINGS, &)
+  # the connection. It tells the client that it goes away when *leave* is closed.
+  def self.serve(handler : QUIC::Session ->, *, settings = SETTINGS, leave : Channel(Nil)? = nil, &)
     server = QUIC::Server.new(Fixtures.server_context)
     server.handle("h3") do |session|
       control = session.open_stream(:unidirectional)
       control.write(join(varint(0), self.settings(settings)))
+      if leave
+        spawn do
+          leave.receive?
+          control.write(frame(7, varint(4)))
+        end
+      end
       handler.call(session)
       session.wait_closed
     end

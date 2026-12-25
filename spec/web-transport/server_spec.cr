@@ -43,8 +43,17 @@ describe WebTransport::Server do
   end
 
   it "ends the session when the handler returns" do
-    with_server(handler(&.accept)) do |port|
-      connect(port).wait_closed(LIMIT).clean?.should be_true
+    sessions = Channel(WebTransport::Session).new(1)
+    handler = handler do |request|
+      session = request.accept
+      session.open_stream << "unfinished"
+      sessions.send(session)
+    end
+    with_server(handler) do |port|
+      session = connect(port)
+      session.wait_closed(LIMIT).clean?.should be_true
+      info = receive(sessions).wait_closed(LIMIT)
+      {info.local?, info.error}.should eq({true, nil})
     end
   end
 
@@ -265,6 +274,18 @@ describe WebTransport::Server do
         receive(closing).should be_nil
       end
       expect_no_fibers
+    end
+
+    it "tells clients with a capsule, too" do
+      with_server(idle_handler) do |port, server|
+        Raw::Client.open(port) do |client|
+          connect = client.connect
+          closing = in_fiber { server.close(LIMIT) }
+          Raw.read_capsule(connect).should eq({Raw::DRAIN_SESSION, Bytes.empty})
+          connect.close_write
+          receive(closing).should be_nil
+        end
+      end
     end
 
     it "closes sessions that do not end in time, and tells them why" do

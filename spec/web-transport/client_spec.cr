@@ -38,6 +38,7 @@ describe WebTransport::Client do
     with_server(idle_handler) do |port, _|
       session = WebTransport.connect(url(port), Fixtures.client_context, config: config)
       session.close
+      eventually { stack_fibers.none?(&.starts_with?("QUIC::Session")) }
     end
     expect_no_fibers
   end
@@ -153,6 +154,25 @@ describe WebTransport::Client do
       first.close
       client.connect
       client.close
+    end
+  end
+
+  it "tells sessions to end when the server shuts down" do
+    respond = ->(session : QUIC::Session) do
+      stream, _ = Raw.accept_connect(session)
+      stream.write(Raw.headers({ {":status", "200"} }))
+      stream.read_timeout = LIMIT
+      stream.skip_to_end
+      stream.close
+    end
+    leave = Channel(Nil).new
+    Raw.serve(respond, leave: leave) do |port|
+      WebTransport.connect(url(port), Fixtures.client_context, config: config) do |session|
+        session.draining?.should be_false
+        leave.close
+        session.wait_draining(LIMIT).should be_true
+        session.closed?.should be_false
+      end
     end
   end
 

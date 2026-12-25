@@ -46,7 +46,9 @@ describe "streams and datagrams that arrive early" do
       connect.write(Raw.headers({ {":status", "200"} }))
     end
     Raw.serve(respond) do |port|
-      config = config(&.close_timeout=(1.millisecond))
+      # They need not wait, because the client knows the session already.
+      config = config(&.early_streams=(0))
+      config.close_timeout = 1.millisecond
       WebTransport.connect("https://127.0.0.1:#{port}/", Fixtures.client_context, config: config) do |session|
         accept(session, UNI).read_string(3).should eq "uni"
         accept(session).read_string(4).should eq "bidi"
@@ -102,6 +104,16 @@ describe "streams and datagrams that arrive early" do
         # The connection goes on.
         client.connect
       end
+    end
+  end
+
+  it "are forgotten when the connection ends" do
+    with_server(idle_handler, config(&.http3.header_timeout=(1.hour))) do |port|
+      Raw::Client.open(port) do |client|
+        client.stream(40)
+        eventually { client.session.stats.try(&.bytes_in_flight) == 0 }
+      end
+      eventually { !stack_fibers.includes?("WebTransport early stream") }
     end
   end
 

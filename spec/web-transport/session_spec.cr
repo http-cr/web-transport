@@ -173,10 +173,11 @@ describe WebTransport::Session do
   end
 
   it "resets its streams when it is over, with a code that says so" do
-    with_server(idle_handler) do |port|
+    with_server(idle_handler) do |port, server|
       Raw::Client.open(port) do |client|
         connect = client.connect
         streams = {client.stream(0), client.stream(0, UNI)}
+        eventually { server.sessions.first.stats.streams_received == 2 }
         connect.write(Raw.data(Raw.close_capsule(0_u32)))
         connect.close_write
         streams.each { |stream| Raw.stop_code(stream).should eq 0x170d7b68 }
@@ -225,6 +226,40 @@ describe WebTransport::Session do
         near.close_write
         far.gets_to_end.should eq "still here"
       end
+    end
+  end
+
+  # A server that does not let the client send more than a little, unless it reads.
+  narrow = config do |config|
+    config.http3.quic.connection_window = 20_000
+    config.http3.quic.max_connection_window = 20_000
+    config.http3.quic.stream_window = 20_000
+    config.http3.quic.max_stream_window = 20_000
+  end
+
+  it "tells the peer what is urgent before all data of streams" do
+    with_session(narrow) do |client, server|
+      near, far = stream_pair(client, server)
+      near.priority = WebTransport::Priority.new(1)
+      near.write(Bytes.new(500_000))
+      client.drain
+      far.skip(100_000)
+      server.draining?.should be_true
+    end
+  end
+
+  it "can be closed although the peer does not read anything" do
+    client_config = config do |config|
+      config.http3.quic.send_buffer_size = 1000
+      config.close_timeout = 50.milliseconds
+    end
+    with_session(narrow, client_config) do |client, server|
+      near, _ = stream_pair(client, server)
+      near.write_timeout = 50.milliseconds
+      expect_raises(IO::TimeoutError) { near.write(Bytes.new(100_000)) }
+      closed = in_fiber { client.close(1_u32, "x" * 1024) }
+      receive(closed).should be_nil
+      client.close_info.try(&.code).should eq 1
     end
   end
 

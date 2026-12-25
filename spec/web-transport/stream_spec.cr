@@ -317,6 +317,7 @@ describe WebTransport::Stream do
           stream.reset(WebTransport::ErrorCode.to_http3(1_u32))
         end
         client.stream(0, UNI, "wanted").close
+        eventually { session.stats.streams_received == 101 }
         received = [] of String
         until received.last? == "wanted"
           stream = accept(session, UNI)
