@@ -34,8 +34,8 @@ jobs:
             os: ubuntu-24.04-arm
             crystal: latest
             threads: 4
-          - name: Ubuntu 22.04, oldest Crystal
-            os: ubuntu-22.04
+          - name: Ubuntu 24.04, oldest Crystal
+            os: ubuntu-24.04
             crystal: "1.22.1"
             threads: 4
           - name: macOS
