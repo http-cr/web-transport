@@ -1,0 +1,205 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebTransport</title>
+<script type="module">
+// Loaded by tools/browser.cr, which fills in the settings.
+const {url, strict, hash} = SETTINGS;
+const encoder = new TextEncoder(), decoder = new TextDecoder();
+const report = (line) => fetch("/report", {method: "POST", body: line});
+const options = (others) => ({serverCertificateHashes: [{algorithm: "sha-256", value: Uint8Array.from(hash)}], ...others});
+
+const within = (promise, what, limit = 30_000) => {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timeout: ${what}`)), limit); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
+const check = (what, actual, expected) => {
+  if (actual !== expected) throw new Error(`${what} is ${JSON.stringify(actual)}, not ${JSON.stringify(expected)}`);
+};
+const refused = async (what, promise) => {
+  const succeeded = await within(promise, what).then(() => true, () => false);
+  if (succeeded) throw new Error(`${what} succeeded`);
+};
+
+const connect = async (path, others = {}) => {
+  const session = new WebTransport(url + path, options(others));
+  // Looked at where it matters.
+  session.closed.catch(() => {});
+  await within(session.ready, `connecting to ${path}`);
+  return session;
+};
+const using = async (path, use) => {
+  const session = await connect(path);
+  const result = await use(session);
+  session.close();
+  return result;
+};
+const readAll = async (readable) => {
+  const reader = readable.getReader(), parts = [];
+  for (;;) {
+    const {value, done} = await within(reader.read(), "reading");
+    if (done) break;
+    parts.push(value);
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+};
+const readText = async (readable) => decoder.decode(await readAll(readable));
+const next = async (readable) => {
+  const reader = readable.getReader();
+  const {value} = await within(reader.read(), "accepting");
+  reader.releaseLock();
+  return value;
+};
+const writeAll = async (writable, data) => {
+  const writer = writable.getWriter();
+  for (let start = 0; start < data.length; start += 65_536) await within(writer.write(data.subarray(start, start + 65_536)), "writing");
+  await within(writer.close(), "closing");
+};
+const echo = async (session, text) => {
+  const stream = await within(session.createBidirectionalStream(), "opening");
+  await writeAll(stream.writable, encoder.encode(text));
+  check("the echo", await readText(stream.readable), text);
+};
+// Like Service.content.
+const content = (size) => {
+  const block = Uint8Array.from({length: 65_521}, (_, index) => Math.imul(index, 31) ^ (index >> 8));
+  return Uint8Array.from({length: size}, (_, index) => block[index % block.length]);
+};
+const digest = async (data) =>
+  `${data.length} ` + Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", data)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+const codeOf = async (promise, what) => {
+  const error = await within(promise, what).then(() => { throw new Error(`no error: ${what}`); }, (error) => error);
+  if (error.streamErrorCode === undefined) throw error;
+  return error.streamErrorCode;
+};
+const datagramWriter = (session) => (session.datagrams.createWritable?.() ?? session.datagrams.writable).getWriter();
+
+const tests = {
+  "bidirectional streams": () => using("/echo", (session) => echo(session, "Hello, Wörld")),
+  "unidirectional streams": () => using("/echo", async (session) => {
+    await writeAll(await session.createUnidirectionalStream(), encoder.encode("one way"));
+    check("the echo", await readText(await next(session.incomingUnidirectionalStreams)), "one way");
+  }),
+  "datagrams": () => using("/echo", async (session) => {
+    const writer = datagramWriter(session), reader = session.datagrams.readable.getReader();
+    const largest = Math.min(session.datagrams.maxDatagramSize, 1100);
+    for (const size of [1, largest]) {
+      const data = content(size);
+      await within(writer.write(data), "sending");
+      const {value} = await within(reader.read(), "receiving");
+      check("the datagram", await digest(value), await digest(data));
+    }
+  }),
+  "streams of the server right after accepting": async () => {
+    let datagrams = 0;
+    for (let round = 0; round < 10; round++) {
+      await using("/greet", async (session) => {
+        const texts = [];
+        for (const readable of [session.incomingUnidirectionalStreams, session.incomingBidirectionalStreams]) {
+          for (let index = 0; index < 10; index++) {
+            const stream = await next(readable);
+            texts.push(await readText(stream.readable ?? stream));
+          }
+        }
+        const expected = ["uni", "bidi"].flatMap((kind) => Array.from({length: 10}, (_, index) => `${kind} ${index}`));
+        check("what the streams have", texts.sort().join(), expected.sort().join());
+        // Browsers may drop datagrams that arrive so early.
+        datagrams += await within(session.datagrams.readable.getReader().read(), "receiving", 200).then(() => 1, () => 0);
+      });
+    }
+    return `${datagrams} of 10 datagrams arrived`;
+  },
+  "250 streams after each other": () => using("/echo", async (session) => {
+    for (let index = 0; index < 250; index++) await echo(session, `stream ${index}`);
+  }),
+  "100 streams at once": () => using("/echo", async (session) => {
+    await Promise.all(Array.from({length: 100}, (_, index) => echo(session, `${index} `.repeat(500))));
+  }),
+  "uploading 8 MB": () => using("/digest", async (session) => {
+    const data = content(8_000_000), stream = await session.createBidirectionalStream();
+    await writeAll(stream.writable, data);
+    check("the digest", await readText(stream.readable), await digest(data));
+  }),
+  "downloading 8 MB": () => using("/bytes?size=8000000", async (session) => {
+    const data = await readAll(await next(session.incomingUnidirectionalStreams));
+    check("the digest", await digest(data), await digest(content(8_000_000)));
+  }),
+  "aborting a stream with a code": () => using("/echo", async (session) => {
+    const stream = await session.createBidirectionalStream(), writer = stream.writable.getWriter(), reader = stream.readable.getReader();
+    await writer.write(encoder.encode("x"));
+    await within(reader.read(), "reading");
+    writer.abort(new WebTransportError({message: "aborted", streamErrorCode: 42})).catch(() => {});
+    // The server sends it back.
+    check("the code", await codeOf(reader.read(), "reading"), 42);
+    await echo(session, "still alive");
+  }),
+  "cancelling a stream with a code": () => using("/echo", async (session) => {
+    const stream = await session.createBidirectionalStream(), writer = stream.writable.getWriter();
+    await writer.write(encoder.encode("x"));
+    await stream.readable.cancel(new WebTransportError({message: "cancelled", streamErrorCode: 200}));
+    // The server notices when it has something to write.
+    const written = (async () => { for (let index = 0; index < 1000; index++) await writer.write(content(10_000)); })();
+    const report = next(session.incomingUnidirectionalStreams).then(readText);
+    if (navigator.userAgent.includes("Firefox")) {
+      const first = await Promise.race([written.then(() => "all written"), report]);
+      if (first === "all written") return "Firefox does not tell the server";
+    }
+    written.catch(() => {});
+    check("the report", await report, "stopped with 200");
+  }),
+  "a stream that the server resets or stops with a code": () => using("/break?code=77", async (session) => {
+    for (const expected of ["reset", "stop"]) {
+      const stream = await next(session.incomingBidirectionalStreams), writer = stream.writable.getWriter(), reader = stream.readable.getReader();
+      check("the text", decoder.decode((await within(reader.read(), "reading")).value), expected);
+      await writer.write(encoder.encode("x"));
+      check("the code", await codeOf(expected === "reset" ? reader.read() : writer.closed, expected), 77);
+    }
+  }),
+  "closing with a code and reason": async () => {
+    const name = crypto.randomUUID(), session = await connect(`/echo?name=${name}`);
+    session.close({closeCode: 4_000_000_000, reason: "tschüß"});
+    const info = await within(session.closed, "closing");
+    check("the code", info.closeCode, 4_000_000_000);
+    await using(`/closed?of=${name}`, async (other) => {
+      check("what the server got", await readText(await next(other.incomingUnidirectionalStreams)), "4000000000 tschüß");
+    });
+  },
+  "being closed with a code and reason": async () => {
+    const session = await connect("/close?code=7&reason=tsch%C3%BC%C3%9F");
+    await writeAll((await session.createBidirectionalStream()).writable, encoder.encode("x")).catch(() => {});
+    const info = await within(session.closed, "closing");
+    check("the code", info.closeCode, 7);
+    check("the reason", info.reason, "tschüß");
+  },
+  "several sessions": async () => {
+    const sessions = await Promise.all(Array.from({length: 5}, () => connect("/echo")));
+    await Promise.all(sessions.map((session, index) => echo(session, `session ${index}`)));
+    sessions.forEach((session) => session.close());
+  },
+  "application protocols": async () => {
+    if (!("protocol" in WebTransport.prototype)) return "not supported by the browser";
+    const session = await connect("/echo", {protocols: ["first", "second"]});
+    check("the protocol", session.protocol, "second");
+    session.close();
+  },
+  "requests that the server refuses": () => refused("connecting", connect("/nowhere")),
+  "pages of an origin that is not allowed": () => refused("connecting", (() => {
+    const session = new WebTransport(`${strict}/echo`, options());
+    session.closed.catch(() => {});
+    return session.ready;
+  })()),
+  "certificates with another hash": () => refused("connecting", connect("/echo", {serverCertificateHashes: [{algorithm: "sha-256", value: new Uint8Array(32)}]})),
+};
+
+await report(`BROWSER ${navigator.userAgent}`);
+for (const [name, test] of Object.entries(tests)) {
+  const start = performance.now();
+  try {
+    const remark = await within(test(), "the whole test", 90_000);
+    await report(`ok: ${name}${remark ? ` (${remark})` : ""} in ${Math.round(performance.now() - start)} ms`);
+  } catch (error) {
+    await report(`FAILED: ${name}: ${error}`);
+  }
+}
+await report(`END ${Object.keys(tests).length}`);
+</script>
