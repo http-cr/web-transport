@@ -12,7 +12,9 @@ describe "datagrams" do
   end
 
   it "have a largest size, which arrives, and nothing larger is sent" do
-    with_session do |client, server|
+    # Without probes for larger packets, which could change the size meanwhile.
+    client_config = config(&.http3.quic.max_udp_payload_size=(1200))
+    with_session(client_config: client_config) do |client, server|
       size = client.max_datagram_size.should_not be_nil
       size.should be > 1100
       data = random_bytes(size)

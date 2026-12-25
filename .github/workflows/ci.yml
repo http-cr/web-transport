@@ -16,6 +16,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Without a limit, the garbage collector of Crystal 1.22 can get stuck on x86-64. See
+  # the README.
+  GC_MAXIMUM_HEAP_SIZE: 4G
+
 jobs:
   test:
     name: ${{ matrix.name }}

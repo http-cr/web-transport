@@ -244,6 +244,10 @@ What we have found about browsers:
   a session, are counted for the whole connection (`Stats#connection_datagrams_dropped`).
 * `sendOrder` of browsers has no equal; there are 8 levels of priority.
 * There is no export of keying material, and no WebTransport over HTTP/2.
+* On x86-64 Linux, the garbage collector of Crystal 1.22 can get stuck in programs with
+  thousands of fibers that allocate several megabytes in one piece. Set the environment
+  variable `GC_MAXIMUM_HEAP_SIZE` for servers, for example to `4G`. See
+  [quic](https://github.com/http-cr/quic#concurrency).
 
 ## Development
 
