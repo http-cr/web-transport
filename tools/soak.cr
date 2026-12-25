@@ -230,11 +230,17 @@ class Soak
     client.connect("/bytes?size=#{LARGE}") do |session|
       check "large download", session.accept_stream(:unidirectional, timeout: LIMIT).try { |stream| Service.digest(stream) } == Service.digest(LARGE)
     end
-    # Each with a connection of its own, since unread data would hold up the others.
-    unread = Array.new(10) { self.client }
-    unread.each(&.connect("/bytes?size=#{LARGE}"))
+    # In the same connection, which they must not hold up.
+    10.times { client.connect("/bytes?size=#{LARGE}") }
+    client.connect("/digest") do |session|
+      session.open_stream do |stream|
+        stream.read_timeout = stream.write_timeout = LIMIT
+        Service.content(LARGE) { |slice| stream.write(slice) }
+        stream.close_write
+        check "large upload beside unread streams", stream.gets_to_end == Service.digest(LARGE)
+      end
+    end
     finished.close
-    unread.each(&.close)
     client.close
     settle
     most - before

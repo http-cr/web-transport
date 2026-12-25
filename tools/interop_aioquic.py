@@ -290,6 +290,13 @@ async def check_use(client: ClientProtocol) -> None:
     check("close by the server", closed == (7, "bye"))
     client.http.send_data(session, b"", True)
 
+    # The authority is localhost.
+    session = client.request("/echo", (b"origin", b"https://evil.example"))
+    await client.wait_for(lambda: session in client.responses)
+    check("origin", client.responses[session][b":status"] == b"403")
+    session = await client.connect_session("/echo", (b"origin", b"https://localhost"))
+    client.close_session(session, 0, "")
+
 
 async def check_early(client: ClientProtocol) -> None:
     session = await client.connect_session("/greet")

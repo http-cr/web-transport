@@ -9,6 +9,8 @@ require "../../src/web-transport"
 #   is reported in a new unidirectional stream.
 # * `/greet` opens 20 streams and sends a datagram at once.
 # * `/close?code=1&reason=x` closes the session with that when the client opens a stream.
+# * `/patient?count=9` takes no unidirectional stream until there is a bidirectional one,
+#   and tells in that one what is in the first *count* of the others.
 # * `/digest` answers in every stream with the size and digest of what was in it.
 # * `/bytes?size=1` opens a stream with that many bytes, see `.content`.
 # * `/break?code=1` opens two streams. When the client has written a byte to them, one is
@@ -54,9 +56,10 @@ module Service
   def self.call(request : WebTransport::Request) : Nil
     params = request.query_params
     case request.path
-    when "/echo"   then echo(accept(request), params["name"]?)
-    when "/greet"  then greet(accept(request))
-    when "/digest" then each_stream(accept(request)) { |stream| stream << digest(stream) }
+    when "/echo"    then echo(accept(request), params["name"]?)
+    when "/greet"   then greet(accept(request))
+    when "/digest"  then accept(request).handle_streams { |stream| stream << digest(stream) }
+    when "/patient" then wait_patiently(accept(request), params["count"].to_i)
     when "/bytes"
       session = accept(request)
       session.open_stream(:unidirectional) { |stream| content(params["size"].to_i64) { |slice| stream.write(slice) } }
@@ -83,19 +86,17 @@ module Service
     @@endings_mutex.synchronize { @@endings[name] ||= Channel(String).new(1) }
   end
 
-  private def self.each_stream(session, kind : WebTransport::StreamKind = WebTransport::StreamKind::Bidirectional, &block : WebTransport::Stream ->) : Nil
-    while stream = session.accept_stream(kind)
-      handle(stream, block)
-    end
-  end
-
-  private def self.handle(stream, block) : Nil
-    spawn(name: "Service stream") do
-      block.call(stream)
-    rescue WebTransport::Error
-    ensure
+  private def self.wait_patiently(session, count) : Nil
+    return unless answer = session.accept_stream
+    texts = [] of String
+    session.each_stream(:unidirectional) do |stream|
+      texts << stream.gets_to_end
       stream.close
+      break if texts.size == count
     end
+    answer << texts.sort!.join(' ')
+    answer.close_write
+    session.wait_closed
   end
 
   private def self.echo(session, name) : Nil
@@ -106,9 +107,9 @@ module Service
     rescue WebTransport::SessionClosed
     end
     spawn(name: "Service streams") do
-      each_stream(session, :unidirectional) { |stream| session.open_stream(:unidirectional) { |reply| IO.copy(stream, reply) } }
+      session.handle_streams(:unidirectional) { |stream| session.open_stream(:unidirectional) { |reply| IO.copy(stream, reply) } }
     end
-    each_stream(session) do |stream|
+    session.handle_streams do |stream|
       IO.copy(stream, stream)
     rescue error : WebTransport::StreamReset
       stream.reset(error.code || 0_u32)

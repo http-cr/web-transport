@@ -5,12 +5,27 @@
 #
 # Client and server share one thread, so each does about half of the work. With
 # --smoke, everything is done once and briefly, to see that it works.
+#
+# Fails if something needs several times as much CPU time or memory as it should, even on
+# a slow machine.
 require "wait_group"
 require "./support/service"
 require "./support/measure"
 
 module Benchmark
   SMOKE = !ARGV.delete("--smoke").nil?
+
+  @@failures = [] of String
+
+  # Ends the program with an error if something was too slow or large.
+  def self.finish : Nil
+    abort "FAILED: #{@@failures.join("; ")}" unless @@failures.empty?
+  end
+
+  # *limit* is the most that *value* may be.
+  private def self.limit(name, value, limit) : Nil
+    @@failures << "#{name}: #{value.round(1)} instead of at most #{limit}" if value > limit
+  end
 
   def self.report(name : String, value : String) : Nil
     puts "#{name.ljust(42)} #{value}"
@@ -26,9 +41,11 @@ module Benchmark
     results.min_by(&.[0])
   end
 
-  private def self.report_rate(name, count, &) : Nil
+  # *most* is how many microseconds of CPU time each may take.
+  private def self.report_rate(name, count, most, &) : Nil
     elapsed, cpu = best { yield }
     report name, "#{(count / elapsed.total_seconds).round.to_i}/s, #{(cpu.total_microseconds / count).round.to_i} us of CPU time for both sides"
+    limit(name, cpu.total_microseconds / count, most)
   end
 
   private def self.echo(session, data : Bytes) : Nil
@@ -41,14 +58,14 @@ module Benchmark
 
   def self.sessions(client) : Nil
     count = SMOKE ? 50 : 3000
-    report_rate("sessions after each other", count) { count.times { client.connect("/echo", &.id) } }
+    report_rate("sessions after each other", count, 4000) { count.times { client.connect("/echo", &.id) } }
   end
 
   # Opens *count* streams, *concurrency* at a time.
   def self.streams(client, concurrency, count = SMOKE ? 500 : 30_000) : Nil
     data = Bytes.new(100)
     client.connect("/echo") do |session|
-      report_rate("streams, #{concurrency} at a time", count) do
+      report_rate("streams, #{concurrency} at a time", count, 1000) do
         remaining = Atomic(Int32).new(count)
         WaitGroup.wait do |group|
           concurrency.times do
@@ -67,7 +84,7 @@ module Benchmark
   def self.datagrams(client) : Nil
     count = SMOKE ? 100 : 20_000
     client.connect("/echo") do |session|
-      report_rate("datagrams there and back", count) do
+      report_rate("datagrams there and back", count, 1000) do
         count.times do
           session.send_datagram(Bytes.new(100))
           session.receive_datagram(1.second)
@@ -92,6 +109,7 @@ module Benchmark
     {"download", "upload"}.each do |direction|
       elapsed, cpu = best { direction == "download" ? download(client, total) : upload(client, total) }
       report direction, "#{(total / elapsed.total_seconds / 1_000_000).round.to_i} MB/s, #{(total / cpu.total_seconds / 1_000_000).round.to_i} MB per second of CPU time"
+      limit("#{direction}, us of CPU time per MB", cpu.total_microseconds / (total / 1_000_000), 60_000)
     end
   end
 
@@ -140,9 +158,13 @@ module Benchmark
       report "CPU time beside #{target} idle", "#{((Tools.cpu_time - cpu).total_seconds / seconds * 100).round(2)}%"
     end
     native_after, collected_after = Tools.memory
-    report "fibers per idle session, both sides", (Tools.fibers // clients.size).to_s
+    fibers = Tools.fibers // clients.size
+    report "fibers per idle session, both sides", fibers.to_s
+    limit("fibers per idle session", fibers, 24)
+    native_growth, collected_growth = {native_after - native, collected_after - collected}.map(&.// clients.size)
+    limit("bytes per idle session", native_growth + collected_growth, 1_000_000)
     report "memory per idle session, both sides",
-      "#{(native_after - native) // clients.size // 1000} KB of C heap, #{(collected_after - collected) // clients.size // 1000} KB of garbage collected heap, " \
+      "#{native_growth // 1000} KB of C heap, #{collected_growth // 1000} KB of garbage collected heap, " \
       "#{(Tools.resident - resident) // clients.size // 1000} KB resident"
     latency(unconnected.first, "beside #{targets.last} idle")
     unconnected.first.close
@@ -178,3 +200,4 @@ Benchmark.throughput(client)
 client.close
 Benchmark.idle(port)
 server.close
+Benchmark.finish

@@ -55,7 +55,7 @@ run() {
 run "Crystal client, aioquic server" 11 \
   "$python" "$aioquic" server 127.0.0.1 "$port" "$certificates/server.crt" "$certificates/server.key" -- \
   "$client" 127.0.0.1 "$port" "$certificates/ca.crt"
-run "aioquic client, Crystal server" 21 \
+run "aioquic client, Crystal server" 22 \
   "$server" 127.0.0.1 "$((port + 1))" "$certificates/server.crt" "$certificates/server.key" -- \
   "$python" "$aioquic" client 127.0.0.1 "$((port + 1))" "$certificates/ca.crt"
 run "Crystal client, Crystal server" 11 \

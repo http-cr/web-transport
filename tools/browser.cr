@@ -17,6 +17,11 @@ class Browser
     "chrome"  => {"--headless=new", "--user-data-dir=PROFILE", "--no-first-run", "--disable-gpu", "--disable-background-networking", "--disable-component-update", "--disable-sync"}.to_a,
     "firefox" => {"--headless", "--no-remote", "--profile", "PROFILE"}.to_a,
   }
+  # What each browser is known not to be able to. Anything else has to pass.
+  GAPS = {
+    "chrome"  => [] of String,
+    "firefox" => ["cancelling a stream with a code"],
+  }
   # For Firefox, which has no arguments for this.
   PREFERENCES = <<-JS
     user_pref("app.update.auto", false);
@@ -30,16 +35,18 @@ class Browser
 
   @arguments : Array(String)
   @executable : String
+  @gaps : Array(String)
   @loaded = false
   @reports = Channel(String).new(100)
 
   def initialize(name : String, executable : String?)
     @arguments = ARGUMENTS[name]? || abort "Unknown browser #{name}"
+    @gaps = GAPS[name]
     executable ||= EXECUTABLES[name].find { |candidate| Process.find_executable(candidate) }
     @executable = executable || abort "#{name} is not installed"
   end
 
-  # Returns whether all tests passed.
+  # Returns whether all tests passed, except for the known gaps.
   def run : Bool
     context, hash = Fixtures.self_signed
     server = serve(context, WebTransport::OriginPolicy.same_host)
@@ -102,7 +109,7 @@ class Browser
   end
 
   private def check_reports : Bool
-    passed = 0
+    passed = gaps = 0
     deadline = Time.instant + LIMIT
     loop do
       select
@@ -110,10 +117,11 @@ class Browser
         @loaded = true
         puts line
         passed += 1 if line.starts_with?("ok: ")
+        gaps += 1 if @gaps.any? { |gap| line.starts_with?("GAP: #{gap}: ") }
         next unless line.starts_with?("END ")
         count = line.lchop("END ").to_i
-        puts "#{passed} of #{count} passed"
-        return passed == count && count > 0
+        puts "#{passed} of #{count} passed, and #{gaps} known gaps of the browser"
+        return passed + gaps == count && passed > gaps
       when timeout(Math.max(deadline - Time.instant, Time::Span::ZERO))
         puts "The browser does not get any further"
         return false

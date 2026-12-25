@@ -74,6 +74,9 @@ const codeOf = async (promise, what) => {
 };
 const datagramWriter = (session) => (session.datagrams.createWritable?.() ?? session.datagrams.writable).getWriter();
 
+// Something that the browser cannot do. tools/browser.cr knows which are acceptable.
+class Gap extends Error {}
+
 const tests = {
   "bidirectional streams": () => using("/echo", (session) => echo(session, "Hello, Wörld")),
   "unidirectional streams": () => using("/echo", async (session) => {
@@ -107,8 +110,16 @@ const tests = {
         datagrams += await within(session.datagrams.readable.getReader().read(), "receiving", 200).then(() => 1, () => 0);
       });
     }
+    if (datagrams === 0) throw new Error("no datagram arrived in 10 rounds");
     return `${datagrams} of 10 datagrams arrived`;
   },
+  "100 streams that the server takes later": () => using("/patient?count=100", async (session) => {
+    const texts = Array.from({length: 100}, (_, index) => `${index}`);
+    await Promise.all(texts.map(async (text) => writeAll(await session.createUnidirectionalStream(), encoder.encode(text))));
+    const stream = await session.createBidirectionalStream();
+    await writeAll(stream.writable, encoder.encode("now"));
+    check("what the server got", await readText(stream.readable), texts.sort().join(" "));
+  }),
   "250 streams after each other": () => using("/echo", async (session) => {
     for (let index = 0; index < 250; index++) await echo(session, `stream ${index}`);
   }),
@@ -140,11 +151,8 @@ const tests = {
     // The server notices when it has something to write.
     const written = (async () => { for (let index = 0; index < 1000; index++) await writer.write(content(10_000)); })();
     const report = next(session.incomingUnidirectionalStreams).then(readText);
-    if (navigator.userAgent.includes("Firefox")) {
-      const first = await Promise.race([written.then(() => "all written"), report]);
-      if (first === "all written") return "Firefox does not tell the server";
-    }
-    written.catch(() => {});
+    const first = await within(Promise.race([written.then(() => "all written", () => report), report]), "writing");
+    if (first === "all written") throw new Gap("does not tell the server");
     check("the report", await report, "stopped with 200");
   }),
   "a stream that the server resets or stops with a code": () => using("/break?code=77", async (session) => {
@@ -177,7 +185,7 @@ const tests = {
     sessions.forEach((session) => session.close());
   },
   "application protocols": async () => {
-    if (!("protocol" in WebTransport.prototype)) return "not supported by the browser";
+    if (!("protocol" in WebTransport.prototype)) throw new Gap("not supported");
     const session = await connect("/echo", {protocols: ["first", "second"]});
     check("the protocol", session.protocol, "second");
     session.close();
@@ -198,7 +206,7 @@ for (const [name, test] of Object.entries(tests)) {
     const remark = await within(test(), "the whole test", 90_000);
     await report(`ok: ${name}${remark ? ` (${remark})` : ""} in ${Math.round(performance.now() - start)} ms`);
   } catch (error) {
-    await report(`FAILED: ${name}: ${error}`);
+    await report(error instanceof Gap ? `GAP: ${name}: ${error.message}` : `FAILED: ${name}: ${error}`);
   }
 }
 await report(`END ${Object.keys(tests).length}`);
