@@ -384,7 +384,7 @@ describe WebTransport::Session do
         client.open_stream
         3.times { |index| client.open_stream(UNI, &.<<(index)) }
         eventually { server.stats.streams_received == 4 }
-        Array.new(3) { receive(texts) }.should eq ["0", "1", "2"]
+        Array.new(3) { receive(texts) }.sort!.should eq ["0", "1", "2"]
         accept(server)
         client.close
         receive(result).should be_nil

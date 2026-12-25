@@ -91,7 +91,8 @@ way, and what the other side has not read is lost. When it matters, wait for an 
 
 The other side gets the streams from `Session#accept_stream`, one by one. `#handle_streams` runs a block in
 a fiber for each, closes the stream afterwards, and resets it if the block raises. `#each_stream` does not
-start fibers; it is for streams that have to be handled in order:
+start fibers; it is for streams that are handled one at a time. Those that arrive at
+about the same time can come in any order:
 
 ```crystal
 def log(session : WebTransport::Session, output : IO) : Nil

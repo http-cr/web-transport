@@ -156,6 +156,8 @@ module WebTransport
     # Waits until the peer opens a stream of this *kind*, and returns it. Returns nil
     # when the session is over.
     #
+    # Those that arrive at about the same time can come in any order.
+    #
     # Streams that are not accepted count as open, even if the peer has closed or reset
     # them, so it has to wait when there are too many.
     #

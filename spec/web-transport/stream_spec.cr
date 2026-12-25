@@ -368,7 +368,7 @@ describe WebTransport::Stream do
   it "waits in the peer until it is accepted" do
     with_session do |client, server|
       10.times { |index| client.open_stream(UNI, &.<<(index)) }
-      Array.new(10) { accept(server, UNI).gets_to_end }.should eq Array.new(10, &.to_s)
+      Array.new(10) { accept(server, UNI).gets_to_end }.sort!.should eq Array.new(10, &.to_s)
     end
   end
 
@@ -400,7 +400,7 @@ describe WebTransport::Stream do
         # As many as may be open.
         eventually { server.stats.streams_received >= 125 }
         texts = Array.new(300) { accept(server, kind).tap { |stream| stream.close_write if stream.writable? }.gets_to_end }
-        texts.should eq Array.new(300) { |index| index % 3 == 0 ? index.to_s : "" }
+        texts.sort!.should eq Array.new(300) { |index| index % 3 == 0 ? index.to_s : "" }.sort!
         receive(opened).should be_nil
         client.stats.streams_opened.should eq server.stats.streams_received
       end
