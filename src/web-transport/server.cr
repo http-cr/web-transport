@@ -74,10 +74,9 @@ module WebTransport
     # (`Session#draining?`), and closed after *timeout*, by default
     # `HTTP3::Config#drain_timeout`, with *code* and *reason*. Returns when that is done,
     # and the sockets are closed; so do not call it in a handler. Handlers that are still
-    # running then are not waited for, but for up to `Config#close_timeout` twice.
+    # running then are not waited for, except for twice `Config#close_timeout`.
     def close(timeout : Time::Span = config.http3.drain_timeout, *, code : UInt32 = 0_u32, reason : String = "") : Nil
       return if closed?
-      deadline = Time.instant + timeout
       group = WaitGroup.new(1)
       spawn(name: "WebTransport shutdown") do
         # Has to begin first, so that no new connections come.
@@ -86,9 +85,6 @@ module WebTransport
         group.done
       end
       @extension.close(timeout, code: code, reason: reason)
-      # Nothing is left of the sessions, but maybe handlers that do not return. Other
-      # requests have the same time.
-      @http3.close(Math.max(deadline - Time.instant, config.close_timeout))
       group.wait
     end
   end

@@ -120,7 +120,7 @@ module WebTransport
     # `SessionClosed` if the session ends before, and `IO::TimeoutError` if nothing of
     # this happens within *timeout*.
     def wait_closed(timeout : Time::Span? = nil) : Nil
-      translate(timeout) { @quic.wait_closed(timeout, cancel: @session.over) }
+      translate(timeout) { @quic.wait_closed(timeout) }
     end
 
     def inspect(io : IO) : Nil

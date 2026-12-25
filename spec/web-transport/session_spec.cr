@@ -146,19 +146,25 @@ describe WebTransport::Session do
       end
     end
 
-    it "wakes up a fiber that waits to send a datagram, although the connection goes on" do
+    it "wakes up all fibers that wait to send a datagram, although the connection goes on" do
       Network.open(0) do |network|
         with_server(idle_handler) do |port|
           network.server_port = port
-          client = new_client(network.port, config: config(&.close_timeout=(50.milliseconds)))
+          client = new_client(network.port)
           other, session = client.connect, client.connect
           network.drop = ->(_from_client : Bool, _data : Bytes) { true }
-          sender = in_fiber { loop { session.send_datagram(Bytes.new(1000)) } }
+          # Some datagrams still leave, but ever fewer, so this many fibers have to wait.
+          senders = Array.new(100) { in_fiber { loop { session.send_datagram(Bytes.new(1000)) } } }
           eventually { session.stats.datagrams_sent >= 64 }
           expect_raises(IO::TimeoutError) { loop { session.send_datagram(Bytes[1], timeout: 5.milliseconds) } }
-          session.close(6_u32)
-          receive(sender).should(be_a(WebTransport::SessionClosed)).info.code.should eq 6
+          closing = in_fiber { session.close(6_u32) }
+          senders.each { |sender| receive(sender).should(be_a(WebTransport::SessionClosed)).info.code.should eq 6 }
           other.closed?.should be_false
+          # The server does not know it yet.
+          select
+          when closing.receive then fail "It did not wait for the server"
+          else
+          end
           network.drop = ->(_from_client : Bool, _data : Bytes) { false }
           client.close
         end

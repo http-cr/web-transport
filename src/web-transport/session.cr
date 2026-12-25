@@ -45,9 +45,7 @@ module WebTransport
     # Whether both sides know that there is a session.
     @begun : Bool
     # Closed as soon as there is close info.
-    #
-    # :nodoc:
-    getter over = Channel(Nil).new
+    @over = Channel(Nil).new
     # Closed when the peer was told, and nothing is left to do.
     @done = Channel(Nil).new
     @draining = Channel(Nil).new

@@ -174,7 +174,8 @@ describe "robustness" do
 
   it "keeps nothing of streams that are over while the session goes on" do
     with_session do |client, server|
-      growth = Array.new(3) do
+      # The first time also shows what others have left behind.
+      growth = Array.new(4) do
         before = memory
         3000.times do
           near, far = stream_pair(client, server)
@@ -182,7 +183,7 @@ describe "robustness" do
           {near, far}.each(&.skip_to_end)
         end
         memory - before
-      end
+      end.skip(1)
       growth.min.should be < 3000 * 200
     end
   end
