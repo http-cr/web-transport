@@ -106,12 +106,12 @@ const tests = {
         }
         const expected = ["uni", "bidi"].flatMap((kind) => Array.from({length: 10}, (_, index) => `${kind} ${index}`));
         check("what the streams have", texts.sort().join(), expected.sort().join());
-        // Browsers may drop datagrams that arrive so early.
-        datagrams += await within(session.datagrams.readable.getReader().read(), "receiving", 200).then(() => 1, () => 0);
+        // The first ones may be lost, because browsers drop what arrives so early.
+        await within(session.datagrams.readable.getReader().read(), "receiving");
+        datagrams++;
       });
     }
-    if (datagrams === 0) throw new Error("no datagram arrived in 10 rounds");
-    return `${datagrams} of 10 datagrams arrived`;
+    check("sessions with datagrams", datagrams, 10);
   },
   "100 streams that the server takes later": () => using("/patient?count=100", async (session) => {
     const texts = Array.from({length: 100}, (_, index) => `${index}`);

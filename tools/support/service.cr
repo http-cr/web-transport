@@ -7,7 +7,7 @@ require "../../src/web-transport"
 # * `/echo` returns bidirectional streams, those of the other kind in new ones, and
 #   datagrams. A stream that is reset is reset with the same code, and one that is stopped
 #   is reported in a new unidirectional stream.
-# * `/greet` opens 20 streams and sends a datagram at once.
+# * `/greet` opens 20 streams at once, and sends datagrams for a moment.
 # * `/close?code=1&reason=x` closes the session with that when the client opens a stream.
 # * `/patient?count=9` takes no unidirectional stream until there is a bidirectional one,
 #   and tells in that one what is in the first *count* of the others.
@@ -126,8 +126,13 @@ module Service
       stream << "bidi " << index
       stream.close_write
     end
-    session.send_datagram("datagram".to_slice)
+    # Browsers drop those that arrive before they have told the page of the session.
+    20.times do
+      session.send_datagram("datagram".to_slice)
+      sleep 10.milliseconds
+    end
     session.wait_closed
+  rescue WebTransport::SessionClosed
   end
 
   private def self.break_streams(session, code) : Nil
