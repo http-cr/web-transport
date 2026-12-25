@@ -105,6 +105,24 @@ describe WebTransport::Session do
       end
     end
 
+    it "gives up after close_timeout if there is no room for the reason" do
+      quic = QUIC::Config.new
+      quic.stream_window = quic.max_stream_window = 100
+      server_config = config do |config|
+        config.close_timeout = 50.milliseconds
+        config.http3.quic.send_buffer_size = 100
+      end
+      with_server(handler(&.accept.close(5_u32, "x" * 1000)), server_config) do |port, server|
+        Raw::Client.open(port, quic: quic) do |client|
+          connect = client.open(BIDI, Raw.connect)
+          # Reading would make room.
+          Raw.stop_code(connect).should eq WebTransport::ErrorCode::SESSION_GONE
+          Raw.reset_code(connect).should eq WebTransport::ErrorCode::SESSION_GONE
+          eventually { server.sessions.empty? }
+        end
+      end
+    end
+
     it "resets streams that were closed, but whose data is still waiting" do
       quic = QUIC::Config.new
       quic.stream_window = quic.max_stream_window = 5000

@@ -220,12 +220,13 @@ module WebTransport
       def connect(authority : String, resource : String, headers : HTTP::Headers, protocols : Enumerable(String), deadline : Time::Instant,
                   dedicated : Bool) : Session
         connection = @connection.as(HTTP3::ClientConnection)
-        # Draft 2 has no other setting.
-        draft_2 = false
         giving_up_silent(connection) do
           check_peer(left(deadline))
           settings = connection.peer_settings
-          draft_2 = settings[ENABLED]? == 1
+          # Draft 2 has no setting beside its own for that.
+          unless settings[ENABLED]? == 1 || settings.connect_protocol?
+            raise Error.new("The server does not support extended CONNECT")
+          end
           limit = settings[MAX_SESSIONS]?
           if limit && limit > 0
             # Also counts those that the server has not accepted yet.
@@ -234,7 +235,7 @@ module WebTransport
             headers["Sec-Webtransport-Http3-Draft02"] = "1"
           end
         end
-        tunnel = connection.connect(PROTOCOL, authority: authority, path: resource, headers: headers, check_settings: !draft_2, timeout: left(deadline))
+        tunnel = connection.connect(PROTOCOL, authority: authority, path: resource, headers: headers, check_settings: false, timeout: left(deadline))
         session = Session.new(connection, tunnel, config, begun: false) do |ended|
           release(ended.id)
           connection.close if dedicated

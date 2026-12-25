@@ -429,4 +429,26 @@ describe WebTransport::Extension do
     http.close
     server.close
   end
+
+  it "does not wait for requests whose client is gone" do
+    requests, gate = Channel(Nil).new(1), Channel(Nil).new
+    sessions = WebTransport::Extension.new(config: config) do |_|
+      requests.send(nil)
+      gate.receive?
+    end
+    server = HTTP3::Server.new(Fixtures.server_context, config: sessions.config.http3, extensions: {sessions}, &.response.print("Hello"))
+    port = server.bind("127.0.0.1", 0).port
+    spawn { server.listen }
+    client = new_client(port)
+    connecting = in_fiber { client.connect }
+    receive(requests)
+    start = Time.instant
+    closing = in_fiber { sessions.close(LIMIT) }
+    client.close
+    receive(connecting).should be_a WebTransport::SessionClosed
+    receive(closing).should be_nil
+    (Time.instant - start).should be < LIMIT / 2
+    gate.close
+    server.close
+  end
 end

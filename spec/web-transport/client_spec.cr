@@ -186,6 +186,36 @@ describe WebTransport::Client do
     expect_no_fibers
   end
 
+  it "uses the connection again if only the application of the server takes too long" do
+    gate = Channel(Nil).new
+    handler = handler do |request|
+      gate.receive? if request.path == "/slow"
+      request.accept.wait_closed
+    end
+    with_server(handler) do |port, _|
+      client = new_client(port, config: config(&.connect_timeout=(1.second)))
+      client.connect.close
+      expect_raises(IO::TimeoutError) { client.connect("/slow") }
+      client.connect.id.should eq 8
+      gate.close
+      client.close
+    end
+  end
+
+  it "needs the setting for extended CONNECT only from servers with a later draft" do
+    respond = ->(session : QUIC::Session) do
+      stream, _ = Raw.accept_connect(session)
+      stream.write(Raw.headers({ {":status", "200"} }))
+      stream.close_write
+    end
+    Raw.serve(respond, settings: {0x33 => 1, 0x2b603742 => 1}) do |port|
+      WebTransport.connect(url(port), Fixtures.client_context, config: config, &.id.should(eq(0)))
+    end
+    Raw.serve(respond, settings: {0x33 => 1, 0xc671706a => 1}) do |port|
+      expect_raises(WebTransport::Error, "extended CONNECT") { WebTransport.connect(url(port), Fixtures.client_context, config: config) }
+    end
+  end
+
   it "gives up if the server sends no settings" do
     config = config(&.connect_timeout=(100.milliseconds))
     server = QUIC::Server.new(Fixtures.server_context)
@@ -216,7 +246,9 @@ describe WebTransport::Client do
     with_server(idle_handler, server_config) do |port|
       client = new_client(port, config: config(&.connect_timeout=(2.seconds)))
       session = client.connect
+      start = Time.instant
       expect_raises(IO::TimeoutError) { client.connect }
+      (Time.instant - start).should be < LIMIT / 2
       # The connection is not to blame.
       session.closed?.should be_false
       session.close

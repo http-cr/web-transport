@@ -91,6 +91,13 @@ describe "capsules" do
     end
   end
 
+  it "do not come after the frame that begins a stream" do
+    with_raw_client do |client, connect, _|
+      connect.write(Raw.join(Raw.varint(0x41), Raw.varint(0), "x".to_slice))
+      client.close_code.should eq HTTP3::ErrorCode::FrameError.value
+    end
+  end
+
   it "break the session if they are incomplete" do
     with_raw_client do |_, connect, session|
       connect.write(Raw.data(close[0, 6]))
