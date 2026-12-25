@@ -2,9 +2,12 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  schedule:
+    # Finds out when new versions of Crystal, OpenSSL or ngtcp2 break something.
+    - cron: "17 5 * * 1"
 
 permissions:
   contents: read
@@ -15,111 +18,99 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 24.04
+            os: ubuntu-24.04
+            crystal: latest
+            threads: 4
+            browsers: true
+          - name: Ubuntu 24.04 ARM
+            os: ubuntu-24.04-arm
+            crystal: latest
+            threads: 4
+          # Bugs of its standard library forbid several threads.
+          - name: Ubuntu 22.04, oldest Crystal
+            os: ubuntu-22.04
+            crystal: "1.22.0"
+            threads: 1
+          - name: macOS
+            os: macos-15
+            crystal: latest
+            threads: 3
     steps:
       - uses: actions/checkout@v4
-
-      - name: Configure Git for private dependencies
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
-        run: |
-          if [ -n "$GH_TOKEN" ]; then
-            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
+      - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: latest
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Run specs
-        run: crystal spec -v --warnings=all
-
-  interop:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure Git for private dependencies
-        env:
-          GH_TOKEN: ${{ secrets.ACCESS_PRIVATE_REPOS }}
+          crystal: ${{ matrix.crystal }}
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
         run: |
-          if [ -n "$GH_TOKEN" ]; then
-            git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-          fi
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Install dependencies
-        run: shards install
-
-      - name: Set up Python and install aioquic
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install aioquic
-        run: python3 -m pip install --upgrade pip aioquic
-
-      - name: Build interop server
-        run: crystal build --warnings=all -o /tmp/wt_interop_server tools/interop_server.cr
-
-      - name: Run aioquic WebTransport interop tests
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake perl pkg-config libssl-dev
+      - name: Install libraries (macOS)
+        if: runner.os == 'macOS'
         run: |
-          set -euo pipefail
-          CERT_DIR=$(mktemp -d)
-          READY_FILE="${CERT_DIR}/ready.port"
-          openssl req -x509 -newkey rsa:2048 \
-            -keyout "${CERT_DIR}/server.key" \
-            -out "${CERT_DIR}/server.crt" \
-            -days 1 -nodes -subj "/CN=localhost"
-
-          WT_INTEROP_HOST=127.0.0.1 \
-          WT_INTEROP_PORT=4433 \
-          WT_INTEROP_CERT="${CERT_DIR}/server.crt" \
-          WT_INTEROP_KEY="${CERT_DIR}/server.key" \
-          WT_INTEROP_READY_FILE="${READY_FILE}" \
-          /tmp/wt_interop_server &
-          SERVER_PID=$!
-
-          trap 'kill "${SERVER_PID}" 2>/dev/null || true; rm -rf "${CERT_DIR}"' EXIT
-
-          for _ in $(seq 1 50); do
-            if [ -s "${READY_FILE}" ]; then
-              break
-            fi
-            sleep 0.1
+          brew install cmake libngtcp2 openssl pkgconf
+          openssl="$(brew deps --installed libngtcp2 | grep -m1 '^openssl')"
+          echo "PKG_CONFIG_PATH=$(brew --prefix "$openssl")/lib/pkgconfig" >> "$GITHUB_ENV"
+      # Also builds OpenSSL and ngtcp2 if the system has none that fit.
+      - run: shards install
+      - name: Run the specs
+        run: crystal spec --warnings=all --error-on-warnings
+      - name: Run the specs on several threads
+        if: matrix.threads > 1
+        run: SPEC_THREADS=${{ matrix.threads }} crystal spec
+      - name: Build the tools
+        run: |
+          mkdir -p bin
+          for tool in server interop_client browser soak benchmark; do
+            crystal build --release --warnings=all --error-on-warnings "tools/$tool.cr" -o "bin/$tool"
           done
-
-          if [ ! -s "${READY_FILE}" ]; then
-            echo "Interop server failed to start" >&2
-            exit 1
-          fi
-
-          PORT=$(cat "${READY_FILE}")
-          python3 tools/interop_aioquic_wt.py --host 127.0.0.1 --port "${PORT}" --path /wt
+      - name: Look for leaks and races
+        run: |
+          bin/soak 2000 1
+          bin/soak 6000 ${{ matrix.threads }}
+      - run: bin/benchmark
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Test against aioquic
+        run: |
+          python -m pip install -r tools/requirements.txt
+          PYTHON=python tools/interop.sh bin/interop_client bin/server
+      # Both are installed on the runner. The tool fails if they are not.
+      - name: Test with Chrome
+        if: matrix.browsers
+        run: |
+          google-chrome --version
+          bin/browser chrome
+      - name: Test with Firefox
+        if: matrix.browsers
+        run: |
+          firefox --version
+          bin/browser firefox
 
   lint:
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Crystal
-        uses: crystal-lang/install-crystal@v1
-        with:
-          crystal: latest
-
-      - name: Check formatting
-        run: crystal tool format --check
-
+      - uses: crystal-lang/install-crystal@v1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake perl pkg-config libssl-dev
+      - run: shards install
+      - run: crystal tool format --check src spec tools
+      - name: Check the shell scripts
+        run: shellcheck tools/*.sh spec/fixtures/*.sh
+      - run: crystal docs --error-on-warnings
       - name: Run Ameba
-        uses: docker://ghcr.io/crystal-ameba/ameba
+        uses: docker://ghcr.io/crystal-ameba/ameba:1.6.4
+        with:
+          args: src spec tools
