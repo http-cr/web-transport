@@ -225,7 +225,8 @@ describe "robustness" do
           raw.stream(0)
           raw.stream(400)
         end
-        eventually { server.sessions.empty? }
+        # Connections last a little longer than their sessions.
+        eventually { server.sessions.empty? && stack_fibers.none?(&.starts_with?("QUIC::Session")) }
         nil
       end
       20.times { use.call }
