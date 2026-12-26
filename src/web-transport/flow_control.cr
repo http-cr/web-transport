@@ -87,12 +87,18 @@ module WebTransport
     # Gives back the right to send *size* bytes, which were not sent. Those who wait try
     # again, even if it is 0.
     def give_back_data(size : Int64) : Nil
-      @mutex.synchronize { @data.give_back(size) }
+      @mutex.synchronize do
+        return if @closed
+        @data.give_back(size)
+      end
     end
 
     # Gives back the right to open a stream.
     def give_back_stream(kind : StreamKind) : Nil
-      @mutex.synchronize { allowance(kind).give_back(1) }
+      @mutex.synchronize do
+        return if @closed
+        allowance(kind).give_back(1)
+      end
     end
 
     private def allowance(kind) : Allowance

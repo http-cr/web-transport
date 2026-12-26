@@ -8,6 +8,10 @@ require "./support/*"
 # Failures that a spec provokes are not worth reading.
 Log.setup(:none)
 
+unless Ngtcp2.reset_stream_at?
+  STDERR.puts "NOTE: ngtcp2 lacks RESET_STREAM_AT; skipping WebTransport draft 15-17 specs (run NGTCP2_BUNDLED=1 scripts/build-ngtcp2.sh in ngtcp2)."
+end
+
 # Specs also have to pass when everything runs in parallel.
 if threads = ENV["SPEC_THREADS"]?.try(&.to_i)
   Fiber::ExecutionContext.default.as(Fiber::ExecutionContext::Parallel).resize(threads)

@@ -4,20 +4,23 @@ module WebTransport
     class Meter
       include QUIC::Stream::Meter
 
-      @arrived : Int64?
-      @taken = 0_i64
+      @arrived : Int64
+      @taken : Int64
 
       # *header_size* is that of the header which this side sends, 0 if the peer has opened
-      # the stream.
-      def initialize(@flow_control : FlowControl, @kind : StreamKind, @header_size : Int64)
+      # the stream. *rx_header_size* is that of the header which the peer sent on a stream it
+      # opened, 0 if this side opened the stream.
+      def initialize(@flow_control : FlowControl, @kind : StreamKind, @header_size : Int64, @rx_header_size : Int64 = 0_i64)
+        @arrived = @rx_header_size
+        @taken = @rx_header_size
       end
 
       def received(arrived : Int64, taken : Int64) : Nil
-        # What was read before is the header.
-        before = @arrived || (@taken = taken)
-        @flow_control.data_received(arrived - before, taken - @taken)
-        @arrived = arrived
-        @taken = taken
+        new_arrived = Math.max(arrived, @rx_header_size)
+        new_taken = Math.max(taken, @rx_header_size)
+        @flow_control.data_received(new_arrived - @arrived, new_taken - @taken)
+        @arrived = new_arrived
+        @taken = new_taken
       end
 
       def discarded(from : Int64, to : Int64) : Nil

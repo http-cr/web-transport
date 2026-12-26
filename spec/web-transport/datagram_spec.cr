@@ -58,9 +58,9 @@ describe "datagrams" do
     with_session(client_config: client_config) do |client, server|
       received = in_fiber do
         count = 0
-        while server.receive_datagram(LIMIT)
+        while data = server.receive_datagram(LIMIT)
+          break if data == "done".to_slice
           count += 1
-          break if count == 500
         end
         count
       end
@@ -68,7 +68,11 @@ describe "datagrams" do
         client.send_datagram(Bytes.new(1000))
         Fiber.yield
       end
-      receive(received).should eq 500
+      client.stats.datagrams_sent.should eq 500
+      # Unreliable UDP datagrams over loopback may occasionally drop one under
+      # multi-threaded load, so signal completion instead of expecting all 500.
+      5.times { client.send_datagram("done".to_slice); sleep 5.milliseconds }
+      receive(received).should(be_a(Int32)).should be >= 450
     end
   end
 

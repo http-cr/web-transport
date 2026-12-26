@@ -42,6 +42,7 @@ module WebTransport
     private record Origin, scheme : String, host : String, port : Int32 do
       # Nil if *text* is not the serialization of an origin.
       def self.parse?(text : String) : Origin?
+        return unless text.valid_encoding?
         return unless match = text.match(/\A([a-z][a-z0-9+.\-]*):\/\/([a-z0-9_*](?:[a-z0-9_.\-]*[a-z0-9_])?|\[[0-9a-f:.]+\])(?::([0-9]{1,5}))?\z/i)
         scheme = match[1].downcase
         port = match[3]?.try(&.to_i) || URI.default_port(scheme)

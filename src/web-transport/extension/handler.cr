@@ -8,21 +8,100 @@ module WebTransport
       private class EarlyStream
         getter id : UInt64
         getter stream : QUIC::Stream
+        getter header_size : Int64
         # Closed when it is clear what becomes of it.
         getter decided = Channel(Nil).new
 
-        def initialize(@id, @stream)
+        def initialize(@id, @stream, @header_size)
+        end
+      end
+
+      # Counts early streams (and their payload bytes) that were rejected before
+      # their session registered, so their flow-control credit is still returned
+      # once the session starts (draft 17 §5).
+      private class RejectedTally
+        @mutex = Sync::Mutex.new
+        @bidi = 0
+        @uni = 0
+        @bytes = 0_i64
+        @flow_control : FlowControl?
+
+        def record_stream(kind : StreamKind) : Nil
+          flow = @mutex.synchronize do
+            if attached = @flow_control
+              attached
+            else
+              kind.bidirectional? ? (@bidi += 1) : (@uni += 1)
+              nil
+            end
+          end
+          if flow
+            flow.stream_received(kind)
+            flow.stream_released(kind)
+          end
+        end
+
+        def record_bytes(delta : Int64) : Nil
+          return unless delta > 0
+          flow = @mutex.synchronize do
+            if attached = @flow_control
+              attached
+            else
+              @bytes += delta
+              nil
+            end
+          end
+          flow.data_received(delta, delta) if flow
+        end
+
+        def attach(flow_control : FlowControl) : Nil
+          bidi, uni, bytes = @mutex.synchronize do
+            @flow_control = flow_control
+            counts = {@bidi, @uni, @bytes}
+            @bidi = @uni = 0
+            @bytes = 0_i64
+            counts
+          end
+          bidi.times do
+            flow_control.stream_received(StreamKind::Bidirectional)
+            flow_control.stream_released(StreamKind::Bidirectional)
+          end
+          uni.times do
+            flow_control.stream_received(StreamKind::Unidirectional)
+            flow_control.stream_released(StreamKind::Unidirectional)
+          end
+          flow_control.data_received(bytes, bytes) if bytes > 0
+        end
+      end
+
+      private class RejectedMeter
+        include QUIC::Stream::Meter
+
+        def initialize(@tally : RejectedTally, @header_size : Int64)
+          @arrived = @header_size
+        end
+
+        def received(arrived : Int64, taken : Int64) : Nil
+          new_arrived = Math.max(arrived, @header_size)
+          delta = new_arrived - @arrived
+          @arrived = new_arrived
+          @tally.record_bytes(delta)
         end
       end
 
       # How many sessions to remember after their end.
       private MAX_ENDED = 256
+      # How many sessions with rejected early streams to track before CONNECT.
+      private MAX_REJECTED_SESSIONS = 128
 
       # What requests have become: sessions, or for servers, requests that the application
       # has not decided about.
       @entries = {} of UInt64 => Session | Request
       @ended = Deque(UInt64).new
       @early = [] of EarlyStream
+      @rejected_early = {} of UInt64 => RejectedTally
+      # Client-side CONNECT requests currently in flight before registration.
+      @pending_connects = 0
       # Guards all of the above, and is never held while waiting.
       @mutex = Sync::Mutex.new
 
@@ -115,12 +194,25 @@ module WebTransport
 
       private def reserve(request : Request) : Nil
         limit = max_sessions(request.draft)
+        early = nil
         reserved = @mutex.synchronize do
-          next false if @extension.closing? || @entries.size >= limit
+          if @extension.closing? || @entries.size >= limit
+            @ended.shift if @ended.size >= MAX_ENDED
+            @ended.push(request.id)
+            @rejected_early.delete(request.id)
+            early = take_early(request.id)
+            next false
+          end
           @entries[request.id] = request
           true
         end
-        raise HTTP3::StreamError.new(HTTP3::ErrorCode::RequestRejected, "Too many sessions") unless reserved
+        unless reserved
+          early.try &.each do |entry|
+            entry.decided.close
+            Stream.refuse(entry.stream, ErrorCode::SESSION_GONE)
+          end
+          raise HTTP3::StreamError.new(HTTP3::ErrorCode::RequestRejected, "Too many sessions")
+        end
       end
 
       private def handle(request : Request) : Nil
@@ -163,21 +255,26 @@ module WebTransport
       end
 
       # Gives *session* the streams that have waited for it, and all others to come.
-      def register(session : Session) : Nil
-        early = @mutex.synchronize do
+      def register(session : Session, *, from_pending : Bool = false) : Nil
+        early, tally = @mutex.synchronize do
+          @pending_connects -= 1 if from_pending
           settle(@entries[session.id]?)
           @entries[session.id] = session
-          take_early(session.id)
+          {take_early(session.id), @rejected_early.delete(session.id)}
+        end
+        if tally && (flow_control = session.flow_control)
+          tally.attach(flow_control)
         end
         early.each do |entry|
           entry.decided.close
-          deliver(session, entry.stream)
+          deliver(session, entry.stream, entry.header_size)
         end
       end
 
       # Forgets a session.
       def release(id : UInt64) : Nil
         early = @mutex.synchronize do
+          @rejected_early.delete(id)
           return unless entry = @entries.delete(id)
           settle(entry)
           @ended.shift if @ended.size >= MAX_ENDED
@@ -200,26 +297,45 @@ module WebTransport
         taken
       end
 
-      private def deliver(session, stream) : Nil
-        Stream.refuse(stream, ErrorCode::SESSION_GONE) unless session.deliver(stream)
+      # Called with the lock held.
+      private def rejected_tally(id : UInt64) : RejectedTally
+        @rejected_early[id] ||= begin
+          @rejected_early.shift if @rejected_early.size >= MAX_REJECTED_SESSIONS
+          RejectedTally.new
+        end
+      end
+
+      private def deliver(session, stream, header_size : Int64) : Nil
+        Stream.refuse(stream, ErrorCode::SESSION_GONE) unless session.deliver(stream, header_size)
       end
 
       def accept_stream(type : UInt64, stream : QUIC::Stream) : Nil
         return unless id = session_id(stream)
         # Sessions are requests, which are bidirectional streams of the client.
         raise HTTP3::ConnectionError.new(HTTP3::ErrorCode::IdError, "Stream for the impossible session #{id}") unless id % 4 == 0
+        header_size = (HTTP3::Varint.size(type) + HTTP3::Varint.size(id)).to_i64
 
         early = nil
+        tally = nil
         session, code = @mutex.synchronize do
           known = @entries[id]?
           next {known, nil} if known.is_a?(Session)
           next {nil, ErrorCode::SESSION_GONE} if @ended.includes?(id)
-          next {nil, ErrorCode::BUFFERED_STREAM_REJECTED} if @early.size >= config.early_streams || @connection.closed?
-          early = EarlyStream.new(id, stream).tap { |entry| @early << entry }
+          if @early.size >= config.early_streams || @connection.closed?
+            tally = rejected_tally(id) unless @connection.closed?
+            next {nil, ErrorCode::BUFFERED_STREAM_REJECTED}
+          end
+          early = EarlyStream.new(id, stream, header_size).tap { |entry| @early << entry }
           {nil, nil}
         end
-        return deliver(session, stream) if session
-        return Stream.refuse(stream, code) if code
+        return deliver(session, stream, header_size) if session
+        if code
+          if tally
+            tally.record_stream(stream.kind)
+            stream.meter = RejectedMeter.new(tally, header_size)
+          end
+          return Stream.refuse(stream, code)
+        end
         early.try { |entry| spawn(name: "WebTransport early stream") { await_session(entry) } }
       end
 
@@ -240,12 +356,17 @@ module WebTransport
           return
         when timeout(config.http3.header_timeout)
         end
-        rejected = @mutex.synchronize do
+        tally = @mutex.synchronize do
           # The request is there, but the application needs time to decide.
-          next false if @entries.has_key?(entry.id)
-          !@early.delete(entry).nil?
+          next if @entries.has_key?(entry.id)
+          next unless @early.delete(entry)
+          rejected_tally(entry.id)
         end
-        Stream.refuse(entry.stream, ErrorCode::BUFFERED_STREAM_REJECTED) if rejected
+        if tally
+          tally.record_stream(entry.stream.kind)
+          entry.stream.meter = RejectedMeter.new(tally, entry.header_size)
+          Stream.refuse(entry.stream, ErrorCode::BUFFERED_STREAM_REJECTED)
+        end
       end
 
       def going_away : Nil
@@ -270,15 +391,21 @@ module WebTransport
                   dedicated : Bool) : Session
         connection = @connection.as(HTTP3::ClientConnection)
         draft = giving_up_silent(connection) { choose_draft(connection, peer_settings(left(deadline))) }
-        headers["Sec-Webtransport-Http3-Draft02"] = "1" if draft.v2?
-        token = draft.reliable? ? PROTOCOL_V15 : PROTOCOL
-        tunnel = connection.connect(token, authority: authority, path: resource, headers: headers, check_settings: false, timeout: left(deadline))
-        session = Session.new(connection, tunnel, config, draft: draft, begun: false) do |ended|
-          release(ended.id)
-          connection.close if dedicated
+        pending = true
+        begin
+          headers["Sec-Webtransport-Http3-Draft02"] = "1" if draft.v2?
+          token = draft.reliable? ? PROTOCOL_V15 : PROTOCOL
+          tunnel = connection.connect(token, authority: authority, path: resource, headers: headers, check_settings: false, timeout: left(deadline))
+          session = Session.new(connection, tunnel, config, draft: draft, begun: false) do |ended|
+            release(ended.id)
+            connection.close if dedicated
+          end
+          # The server can open streams before its answer arrives.
+          register(session, from_pending: true)
+          pending = false
+        ensure
+          @mutex.synchronize { @pending_connects -= 1 } if pending
         end
-        # The server can open streams before its answer arrives.
-        register(session)
         begin
           session.start(giving_up_silent(connection) { await_answer(tunnel, protocols, deadline) })
         rescue error
@@ -291,7 +418,7 @@ module WebTransport
       end
 
       # The newest that the server supports. Raises `Error` if there is none, or the server
-      # allows no further session.
+      # allows no further session. Reserves a pending slot atomically under `@mutex`.
       private def choose_draft(connection, settings) : Draft
         offered = reliable_offered?(connection, settings)
         draft = offered && reliable_possible?(connection, settings) ? announced_draft(settings) : usable_old_draft(settings)
@@ -301,8 +428,13 @@ module WebTransport
           raise Error.new("The server offers WebTransport, but not all that it needs")
         end
         limit = allowed_sessions(draft, settings)
-        # Also counts those that the server has not accepted yet.
-        raise Error.new("The server allows only #{limit} sessions at a time") if limit && entries.size >= limit
+        @mutex.synchronize do
+          # Also counts those that the server has not accepted yet or are being opened.
+          if limit && (@entries.size + @pending_connects) >= limit
+            raise Error.new("The server allows only #{limit} sessions at a time")
+          end
+          @pending_connects += 1
+        end
         draft
       end
 

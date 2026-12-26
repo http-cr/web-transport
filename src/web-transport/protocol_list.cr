@@ -15,6 +15,7 @@ module WebTransport
     # The strings of a list. Empty if there is anything else in it, since then the
     # header has to be ignored.
     def self.parse(value : String) : Array(String)
+      return [] of String unless value.valid_encoding?
       scanner = StringScanner.new(value.strip(' '))
       protocols = [] of String
       return protocols if scanner.eos?

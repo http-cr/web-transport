@@ -208,7 +208,7 @@ module WebTransport
     # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
     # variable that is assigned in a loop is the same one every time, so if a fiber
     # started there uses it, it may get the stream of a later round.
-    def accept_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream?
+    def accept_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil, hold : Bool = false) : Stream?
       queue = incoming(kind)
       stream = if timeout
                  select
@@ -222,7 +222,7 @@ module WebTransport
                end
       # The others were closed.
       return if stream.nil? || closed?
-      stream.release
+      stream.release unless hold
       stream
     end
 
@@ -237,8 +237,8 @@ module WebTransport
     #   end
     # end
     # ```
-    def each_stream(kind : StreamKind = StreamKind::Bidirectional, & : Stream ->) : Nil
-      while stream = accept_stream(kind)
+    def each_stream(kind : StreamKind = StreamKind::Bidirectional, *, hold : Bool = false, & : Stream ->) : Nil
+      while stream = accept_stream(kind, hold: hold)
         yield stream
       end
     end
@@ -260,7 +260,7 @@ module WebTransport
     # ```
     def handle_streams(kind : StreamKind = StreamKind::Bidirectional, *, error_code : UInt32 = 0_u32, &block : Stream ->) : Nil
       WaitGroup.wait do |group|
-        each_stream(kind) do |stream|
+        each_stream(kind, hold: true) do |stream|
           group.spawn(name: "WebTransport stream") { handle(stream, error_code, block) }
         end
       end
@@ -296,8 +296,8 @@ module WebTransport
     # session is over.
     #
     # :nodoc:
-    def deliver(quic : QUIC::Stream) : Bool
-      stream = Stream.new(self, quic)
+    def deliver(quic : QUIC::Stream, rx_header_size : Int64 = 0_i64) : Bool
+      stream = Stream.new(self, quic, rx_header_size: rx_header_size)
       return false unless register(stream)
       @flow_control.try(&.stream_received(quic.kind))
       @streams_received.add(1)
@@ -456,8 +456,10 @@ module WebTransport
       info = CloseInfo.new(code, reason, local: true)
       finish(info) do |begun|
         next cancel(HTTP3::ErrorCode::RequestCancelled) unless begun
-        write_capsule(HTTP3::Capsule.new(CLOSE_SESSION, info.to_slice))
-        @tunnel.close_write
+        @tunnel_mutex.synchronize do
+          HTTP3::Capsule.new(CLOSE_SESSION, info.to_slice).to_io(@tunnel)
+          @tunnel.close_write
+        end
       rescue IO::Error
         # It does not read, or is gone.
         @tunnel.reset(ErrorCode::SESSION_GONE)
@@ -515,15 +517,13 @@ module WebTransport
       end
       @over.close
       @tunnel.close_datagrams
+      @incoming.each_value(&.close)
+      @datagrams.close
+      @draining.close
+      @flow_control.try(&.close)
       yield begun
     ensure
-      if streams
-        @incoming.each_value(&.close)
-        @datagrams.close
-        @draining.close
-        @flow_control.try(&.close)
-        streams.each(&.abandon(ErrorCode::SESSION_GONE))
-      end
+      streams.try(&.each(&.abandon(ErrorCode::SESSION_GONE)))
     end
 
     private def receive_capsules : Nil

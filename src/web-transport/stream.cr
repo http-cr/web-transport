@@ -30,12 +30,13 @@ module WebTransport
     @header_size : Int32
 
     # *header* is what the stream has to begin with. `#begin` sends it.
+    # *rx_header_size* is the size of the header the peer sent on a remote stream.
     #
     # :nodoc:
-    def initialize(@session, @quic, @header : Bytes = Bytes.empty)
+    def initialize(@session, @quic, @header : Bytes = Bytes.empty, *, rx_header_size : Int64 = 0_i64)
       @header_size = @header.size
       if flow_control = @session.flow_control
-        @quic.meter = FlowControl::Meter.new(flow_control, @quic.kind, @header_size.to_i64)
+        @quic.meter = FlowControl::Meter.new(flow_control, @quic.kind, @header_size.to_i64, rx_header_size)
       end
     end
 
