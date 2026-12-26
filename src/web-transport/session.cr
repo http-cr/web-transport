@@ -468,6 +468,10 @@ module WebTransport
       info = CloseInfo.new(code, reason, local: true)
       finish(info) do |begun|
         next cancel(HTTP3::ErrorCode::RequestCancelled) unless begun
+        # Whoever writes to the tunnel, or waits for that, gives up at the deadline.
+        spawn(name: "WebTransport close") do
+          @tunnel.reset(ErrorCode::SESSION_GONE) unless WebTransport.wait(@done, @config.close_timeout)
+        end
         @tunnel_mutex.synchronize do
           remaining = deadline - Time.instant
           if remaining <= Time::Span::ZERO
@@ -583,7 +587,10 @@ module WebTransport
 
     # Tells the peer about limits, until there is nothing new.
     private def send_limits : Nil
-      while capsule = @flow_control.try(&.next_capsule)
+      while flow_control = @flow_control
+        # So that slow readers do not cause a packet for every few bytes.
+        sleep 2.milliseconds if flow_control.small_step?
+        break unless capsule = flow_control.next_capsule
         write_capsule(capsule)
       end
     rescue error : HTTP3::StreamError

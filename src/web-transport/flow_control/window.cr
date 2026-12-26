@@ -12,6 +12,9 @@ module WebTransport
 
       @arrived = 0_u64
       @taken = 0_u64
+      @peer_blocked = false
+
+      getter type : UInt64
 
       # *min_step* is how much more is worth telling at least.
       def initialize(size : Int32, @type : UInt64, @min_step : UInt64 = 1_u64)
@@ -35,14 +38,24 @@ module WebTransport
       def due? : Bool
         return false if exceeded?
         step = @taken + @size - @granted
-        return step > 0 if @arrived == @granted
+        return step > 0 if @peer_blocked || @arrived == @granted
         step >= Math.max(Math.min(@granted - @arrived, @size // 2), @min_step)
+      end
+
+      # The peer says that it is stuck at *limit*.
+      def blocked(limit : UInt64) : Nil
+        @peer_blocked = true if limit == @granted
+      end
+
+      def large_step? : Bool
+        due? && @taken + @size - @granted >= @min_step
       end
 
       # The capsule that does, if there is need.
       def grant : HTTP3::Capsule?
         return unless due?
         @granted = @taken + @size
+        @peer_blocked = false
         FlowControl.capsule(@type, @granted)
       end
     end

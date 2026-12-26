@@ -151,8 +151,9 @@ module WebTransport
           when allowance.limit_type
             allowance.increase(value)
           when allowance.blocked_type
-            # There is nothing to do: the peer gets what it can have without asking.
             allowance.check(value)
+            windows.each { |window| window.blocked(value) if window.type == allowance.limit_type }
+            send_later
           end
         end
       end
@@ -179,6 +180,14 @@ module WebTransport
       return unless @violation || {@data, @streams_bidi, @streams_uni}.any?(&.unreported?) || windows.any?(&.due?)
       @sending = true
       spawn(name: "WebTransport flow control") { @send.call }
+    end
+
+    # Whether all there is to tell is that the peer, which is stuck, can have a little more.
+    def small_step? : Bool
+      @mutex.synchronize do
+        next false if @closed || @violation || {@data, @streams_bidi, @streams_uni}.any?(&.unreported?)
+        windows.any?(&.due?) && windows.none?(&.large_step?)
+      end
     end
 
     private def windows

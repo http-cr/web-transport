@@ -105,6 +105,57 @@ describe "WebTransport review regressions" do
           end
         end
       end
+
+      it "honors WT_DATA_BLOCKED so an actively read stream does not stall behind unread streams (Round 3 M1)" do
+        server_config = config do |cfg|
+          cfg.session_window = 100_000
+          cfg.http3.quic.stream_window = 16_384
+          cfg.http3.quic.max_stream_window = 16_384
+        end
+        app = handler do |request|
+          session = request.accept
+          session.handle_streams do |stream|
+            tag = stream.read_byte
+            if tag == 1_u8
+              # Actively read this live stream to completion.
+              stream.skip_to_end
+              stream << "done"
+              stream.close_write
+            else
+              # Stalled streams stay unread until the session closes.
+              session.wait_closed(LIMIT)
+            end
+          end
+        end
+
+        with_server(app, server_config) do |port|
+          client = new_client(port)
+          begin
+            session = client.connect("/")
+            # Open 2 unread streams that fill their QUIC stream buffers + hold buffered session credit.
+            stalled = Array.new(2) do
+              stream = session.open_stream
+              stream.write_byte(0_u8)
+              stream.write_timeout = 50.milliseconds
+              stream.write(Bytes.new(60_000, 0xaa_u8)) rescue nil
+              stream
+            end
+            # Now send 250 KB on a live stream; WT_DATA_BLOCKED must keep room flowing.
+            live = session.open_stream
+            live.write_timeout = LIMIT
+            live.read_timeout = LIMIT
+            live.write_byte(1_u8)
+            live.write(Bytes.new(250_000, 0xbb_u8))
+            live.close_write
+            live.gets_to_end.should eq "done"
+            live.close
+            stalled.each(&.close)
+            session.close
+          ensure
+            client.close
+          end
+        end
+      end
     end
 
     if Ngtcp2.reset_stream_at?
