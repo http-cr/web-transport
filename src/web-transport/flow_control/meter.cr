@@ -27,6 +27,23 @@ module WebTransport
         @flow_control.give_back_data(body(from) - body(to))
       end
 
+      def release(from : Int64, to : Int64) : Bool
+        @flow_control.give_back_data(body(from) - body(to))
+        true
+      end
+
+      def claim(offset : Int64, size : Int32) : Int32
+        body_start = Math.max(offset, @header_size)
+        body_end = offset + size
+        return size if body_end <= @header_size
+        header_part = (body_start - offset).to_i32
+        body_need = (body_end - body_start).to_i32
+        taken, _ = @flow_control.take_data(body_need)
+        header_part + taken
+      rescue IO::Error
+        header_part || 0
+      end
+
       private def body(size) : Int64
         Math.max(size - @header_size, 0_i64)
       end

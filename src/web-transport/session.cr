@@ -562,6 +562,7 @@ module WebTransport
           raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "Capsule 0x#{capsule.type.to_s(16)} is of HTTP/2")
         else
           @flow_control.try(&.receive(capsule))
+          @connection.session.resume_streams if capsule.type == FlowControl::MAX_DATA
         end
       end
       # This means the same as the code 0.

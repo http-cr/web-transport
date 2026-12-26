@@ -156,6 +156,64 @@ describe "WebTransport review regressions" do
           end
         end
       end
+
+      it "returns session credit for unsent bytes on a QUIC-blocked stream and delivers them once unblocked (M6)" do
+        server_config = config do |cfg|
+          cfg.session_window = 50_000
+          cfg.http3.quic.stream_window = 16_384
+          cfg.http3.quic.max_stream_window = 16_384
+        end
+        read_stalled = Channel(Nil).new
+        stalled_size = Channel(Int32).new(1)
+        app = handler do |request|
+          session = request.accept
+          session.handle_streams do |stream|
+            tag = stream.read_byte
+            if tag == 1_u8
+              stream.skip_to_end
+              stream << "live-ok"
+              stream.close_write
+            else
+              # Stay unread until the live stream has finished, then drain all 50,000 bytes.
+              read_stalled.receive?
+              stalled_size.send(stream.getb_to_end.size)
+            end
+          end
+        end
+
+        with_server(app, server_config) do |port|
+          client = new_client(port)
+          begin
+            session = client.connect("/")
+            # Write the ENTIRE 50,000-byte session_window to one unread stream whose
+            # QUIC stream window is only 16 KB. Unsent bytes must return session credit.
+            stalled = session.open_stream
+            stalled.write_timeout = LIMIT
+            stalled.write_byte(0_u8)
+            stalled.write(Bytes.new(50_000, 0xaa_u8))
+            stalled.close_write
+
+            # Live stream sends 200 KB (4x session_window) while stalled is completely unread.
+            live = session.open_stream
+            live.write_timeout = LIMIT
+            live.read_timeout = LIMIT
+            live.write_byte(1_u8)
+            live.write(Bytes.new(200_000, 0xbb_u8))
+            live.close_write
+            live.gets_to_end.should eq "live-ok"
+            live.close
+
+            # Now read the stalled stream: its remaining unsent bytes must claim credit and arrive intact.
+            read_stalled.close
+            receive(stalled_size).should eq 50_000
+            stalled.close
+            session.close
+          ensure
+            read_stalled.close
+            client.close
+          end
+        end
+      end
     end
 
     if Ngtcp2.reset_stream_at?

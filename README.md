@@ -282,8 +282,6 @@ What we have found about browsers:
 * Datagrams that are lost on the way are not counted. Those that arrive, but are dropped before they get to
   a session, are counted for the whole connection (`Stats#connection_datagrams_dropped`).
 * `sendOrder` of browsers has no equal; there are 8 levels of priority.
-* Data counts for the limit of a session as soon as it is written, even if it waits because its stream is
-  stuck.
 * There is no WebTransport over HTTP/2.
 * The garbage collector of Crystal 1.22 can get stuck in programs that have had thousands of
   fibers and allocate 8 megabytes or more in one piece. Set the environment
