@@ -157,7 +157,11 @@ describe WebTransport::Server do
     handler = handler do |request|
       raise Unspeakable.new if request.path == "/before"
       session = request.accept
-      raise Unspeakable.new if session.accept_stream.try(&.gets_to_end) == "session"
+      if request.path == "/session"
+        # When the client knows the session.
+        session.accept_stream.try(&.gets_to_end)
+        raise Unspeakable.new
+      end
       session.handle_streams(error_code: 5_u32) { |_| raise Unspeakable.new }
     end
     with_server(handler) do |port, _|
@@ -165,11 +169,10 @@ describe WebTransport::Server do
       Log.builder.bind("web-transport", :error, Log::IOBackend.new(IO::Memory.new, dispatcher: :sync))
       # The fibers say on standard error what has happened to them.
       expect_raises(WebTransport::SessionRefused) { client.connect("/before") }
-      session = client.connect
-      session.open_stream(&.<<("session"))
+      session = client.connect("/session")
+      session.open_stream(&.<<("x"))
       session.wait_closed(LIMIT).error.should(be_a(QUIC::StreamReset)).code.should eq HTTP3::ErrorCode::InternalError.value
       session = client.connect
-      session.open_stream(&.<<("stream"))
       expect_raises(WebTransport::StreamReset) { exchange(session, "x") }.code.should eq 5
       client.close
     ensure
