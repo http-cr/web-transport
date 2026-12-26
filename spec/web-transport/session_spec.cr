@@ -81,11 +81,13 @@ describe WebTransport::Session do
         codes.send(Raw.stop_code(stream))
       end
       Raw.serve(respond) do |port|
-        config = config(&.close_timeout=(50.milliseconds))
-        session = WebTransport.connect("https://127.0.0.1:#{port}/", Fixtures.client_context, config: config)
+        # Its connection outlives the session.
+        client = new_client(port, config: config(&.close_timeout=(50.milliseconds)))
+        session = client.connect
         session.close(5_u32)
         session.close_info.try(&.code).should eq 5
         receive(codes).should eq WebTransport::ErrorCode::SESSION_GONE
+        client.close
       end
     end
 

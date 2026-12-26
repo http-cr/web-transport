@@ -304,12 +304,11 @@ describe WebTransport::Stream do
   end
 
   it "is sent according to its priority" do
-    # Until this side may send, everything has to wait.
+    # This side may send no more than 20 KB before the other has read them.
     server_config = config do |config|
       config.http3.quic.connection_window = 20_000
       config.http3.quic.max_connection_window = 20_000
-      config.http3.quic.stream_window = 20_000
-      config.http3.quic.max_stream_window = 20_000
+      config.http3.quic.memory_limit = 0
     end
     with_session(server_config) do |client, server|
       blocker, far = stream_pair(client, server)
@@ -322,16 +321,16 @@ describe WebTransport::Stream do
         near.close_write
         {urgency, other}
       end
-      order = Channel(Int32).new(3)
-      streams.each do |urgency, other|
-        spawn do
-          other.skip_to_end
-          order.send(urgency)
+      waiting = streams.to_h
+      # Makes room for the others.
+      far.close
+      {1, 4, 6}.each do |urgency|
+        waiting.delete(urgency).should_not(be_nil).skip_to_end
+        # Those that come after the next one have to wait until all of it was sent.
+        waiting.keys.sort!.skip(1).each do |other|
+          server.@connection.session.synchronize { waiting[other].@quic.@incoming.bytesize }.should eq 0
         end
       end
-      blocker.close_write
-      far.skip_to_end
-      Array.new(3) { receive(order) }.should eq [1, 4, 6]
     end
   end
 
