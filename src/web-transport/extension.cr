@@ -22,8 +22,20 @@ module WebTransport
     #
     # :nodoc:
     MAX_SESSIONS = 0xc671706a_u64
+    # The setting of drafts 15 and 16.
+    #
+    # :nodoc:
+    ENABLED_V16 = 0x2c7cf000_u64
+    # The setting of draft 17.
+    #
+    # :nodoc:
+    ENABLED_V17 = 0x20b8933b_u64
     # :nodoc:
     PROTOCOL = "webtransport"
+    # The same since draft 15.
+    #
+    # :nodoc:
+    PROTOCOL_V15 = "webtransport-h3"
     # :nodoc:
     STREAM_TYPE = 0x54_u64
     # :nodoc:
@@ -62,7 +74,16 @@ module WebTransport
 
     def settings : Hash(UInt64, UInt64)
       # For clients the number has no meaning.
-      {ENABLED => 1_u64, MAX_SESSIONS => @config.max_sessions.to_u64}
+      settings = {ENABLED => 1_u64, MAX_SESSIONS => @config.max_sessions.to_u64}
+      settings.merge!({ENABLED_V16 => 1_u64, ENABLED_V17 => 1_u64}).merge!(FlowControl.settings(@config)) if reliable?
+      settings
+    end
+
+    # Whether this side can speak drafts 15 to 17, which depends on the library for QUIC.
+    #
+    # :nodoc:
+    def reliable? : Bool
+      @config.http3.quic.reliable_resets?
     end
 
     def datagrams? : Bool
@@ -70,7 +91,8 @@ module WebTransport
     end
 
     def protocols : Enumerable(String)
-      @handler ? {PROTOCOL} : [] of String
+      return [] of String unless @handler
+      reliable? ? [PROTOCOL, PROTOCOL_V15] : [PROTOCOL]
     end
 
     def stream_types : Enumerable(UInt64)
@@ -79,11 +101,6 @@ module WebTransport
 
     def frame_types : Enumerable(UInt64)
       {FRAME_TYPE}
-    end
-
-    # That of all drafts that this shard speaks.
-    def misplaced_frame_error : HTTP3::ErrorCode | UInt64
-      HTTP3::ErrorCode::FrameError
     end
 
     # They wait for `Session#accept_stream`, and before that maybe for their session.

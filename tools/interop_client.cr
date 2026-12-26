@@ -1,17 +1,22 @@
 # The client half of the interoperability test: uses the first three paths of
-# tools/support/service.cr at *HOST*, and fails at the first thing that goes wrong.
+# tools/support/service.cr at *HOST*, and fails at the first thing that goes wrong. That
+# can also be the DRAFT that is spoken, which is a number or "newest".
 #
-#     interop_client HOST PORT CA_CERTIFICATE
+#     interop_client HOST PORT CA_CERTIFICATE DRAFT
 require "./support/service"
 
-abort "usage: interop_client HOST PORT CA_CERTIFICATE" unless ARGV.size == 3
+abort "usage: interop_client HOST PORT CA_CERTIFICATE DRAFT" unless ARGV.size == 4
 
 class InteropClient
   LIMIT = 30.seconds
 
   @client : WebTransport::Client
 
-  def initialize(host, port, authority)
+  @draft : WebTransport::Draft
+
+  def initialize(host, port, authority, draft)
+    newest = Ngtcp2.reset_stream_at? ? WebTransport::Draft::V17 : WebTransport::Draft::V7
+    @draft = draft == "newest" ? newest : WebTransport::Draft.new(draft.to_i)
     tls = OpenSSL::SSL::Context::Client.new
     tls.ca_certificates = authority
     @client = WebTransport::Client.new("https://#{host}:#{port}", tls)
@@ -40,6 +45,7 @@ class InteropClient
 
   def run : Nil
     @client.connect("/echo", protocols: {"one", "two"}) do |session|
+      check "draft #{@draft.value}", session.draft == @draft
       check "application protocol", session.protocol == "two"
       use(session)
     end
@@ -94,5 +100,5 @@ class InteropClient
 end
 
 STDOUT.sync = true
-InteropClient.new(ARGV[0], ARGV[1], ARGV[2]).run
+InteropClient.new(ARGV[0], ARGV[1], ARGV[2], ARGV[3]).run
 puts "PASSED"

@@ -26,14 +26,25 @@ module WebTransport
     private CLOSE_SESSION = 0x2843_u64
     private DRAIN_SESSION = 0x78ae_u64
     private CAPSULES      = {HTTP3::Capsule::DATAGRAM, CLOSE_SESSION, DRAIN_SESSION}
-    private MIN_CLEANUP   = 32
+    # WT_MAX_STREAM_DATA and WT_STREAM_DATA_BLOCKED of WebTransport over HTTP/2, which must
+    # not be used here.
+    private PROHIBITED  = {0x190b4d3e_u64, 0x190b4d42_u64}
+    private MIN_CLEANUP = 32
 
     # What the server has selected of the application protocols that the client
     # offers. Nil if it did not.
     getter protocol : String?
 
+    # Which version of the protocol both sides speak.
+    getter draft : Draft
+
     # :nodoc:
     getter config : Config
+
+    # Nil if the peer has none, or the draft.
+    #
+    # :nodoc:
+    getter flow_control : FlowControl?
 
     # Guards the streams, the close info and *begun*, and is never held while waiting.
     @mutex = Sync::Mutex.new
@@ -62,7 +73,7 @@ module WebTransport
     # that the server has accepted, it does so with `#start`.
     #
     # :nodoc:
-    def initialize(@connection : HTTP3::Connection, @tunnel : HTTP3::Tunnel, @config, *, @begun : Bool, &@on_done : Session ->)
+    def initialize(@connection : HTTP3::Connection, @tunnel : HTTP3::Tunnel, @config, *, @draft : Draft, @begun : Bool, &@on_done : Session ->)
       quic = @config.http3.quic
       @incoming = {
         bidirectional:  Channel(Stream).new(Math.max(quic.max_streams_bidi, 1)),
@@ -72,6 +83,10 @@ module WebTransport
       # Only capsules are written to it, which are few, small and urgent.
       @tunnel.write_timeout = @config.close_timeout
       @tunnel.priority = HTTP3::Priority.new(0, incremental: true)
+      settings = @connection.peer_settings
+      if @draft.reliable? && FlowControl.enabled?(settings)
+        @flow_control = FlowControl.new(@config, settings) { send_limits }
+      end
     end
 
     # Handles what the peer does until the session is over. Raises `SessionClosed` if it
@@ -120,23 +135,41 @@ module WebTransport
     # Raises `SessionClosed` if the session is over, and `IO::TimeoutError` if there is
     # no stream within *timeout*.
     def open_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil) : Stream
-      check_open
+      deadline = Time.instant + timeout if timeout
+      wait_allowed(kind, deadline)
       quic = begin
-        @connection.session.open_stream(kind, timeout: timeout, cancel: @over)
-      rescue QUIC::ConnectionError | QUIC::Cancelled
-        raise SessionClosed.new(wait_closed)
+        @connection.session.open_stream(kind, timeout: WebTransport.left(deadline), cancel: @over)
+      rescue error
+        @flow_control.try(&.give_back_stream(kind))
+        raise SessionClosed.new(wait_closed) if error.is_a?(QUIC::ConnectionError | QUIC::Cancelled)
+        raise error
       end
-      stream = Stream.new(self, quic)
+      stream = Stream.new(self, quic, header(kind))
       unless register(stream)
         stream.close
         raise SessionClosed.new(wait_closed)
       end
       @streams_opened.add(1)
+      stream.begin
+      stream
+    end
+
+    # Waits until the peer allows another stream in this session.
+    private def wait_allowed(kind, deadline) : Nil
+      loop do
+        check_open
+        return unless change = @flow_control.try(&.take_stream(kind))
+        next if WebTransport.wait(change, deadline)
+        raise IO::TimeoutError.new("The peer allows no further stream in this session")
+      end
+    end
+
+    # What a stream begins with.
+    private def header(kind) : Bytes
       header = IO::Memory.new(16)
       HTTP3::Varint.write(header, kind.bidirectional? ? Extension::FRAME_TYPE : Extension::STREAM_TYPE)
       HTTP3::Varint.write(header, id)
-      stream.write(header.to_slice)
-      stream
+      header.to_slice
     end
 
     # Opens a stream like `#open_stream`, passes it to the block, and closes it at the
@@ -266,6 +299,7 @@ module WebTransport
     def deliver(quic : QUIC::Stream) : Bool
       stream = Stream.new(self, quic)
       return false unless register(stream)
+      @flow_control.try(&.stream_received(quic.kind))
       @streams_received.add(1)
       incoming(quic.kind).send(stream)
       true
@@ -344,6 +378,29 @@ module WebTransport
       @datagrams.shift(timeout)
     end
 
+    # Keys
+
+    # Derives *size* bytes of secret keying material from the TLS handshake (RFC 8446
+    # section 7.5). Both sides get the same for the same arguments, and other sessions
+    # something else. To use it as a key, for example.
+    #
+    # *label* tells what it is for, and has 1 to 255 bytes; *context* has no more than 255.
+    # Otherwise this raises `ArgumentError`. Raises `SessionClosed` if the session is over.
+    def export_keying_material(label : String, context : Bytes = Bytes.empty, *, size : Int32) : Bytes
+      raise ArgumentError.new("Label of #{label.bytesize} bytes") unless 1 <= label.bytesize <= 255
+      raise ArgumentError.new("Context of #{context.size} bytes") if context.size > 255
+      check_open
+      full = IO::Memory.new
+      full.write_bytes(id, IO::ByteFormat::BigEndian)
+      {label.to_slice, context}.each do |part|
+        full.write_byte(part.size.to_u8)
+        full.write(part)
+      end
+      @connection.session.export_keying_material("EXPORTER-WebTransport", full.to_slice, size: size)
+    rescue QUIC::ConnectionError
+      raise SessionClosed.new(wait_closed)
+    end
+
     # The end
 
     # Whether the session is over.
@@ -359,7 +416,7 @@ module WebTransport
     # Waits until the session is over, and returns why. Raises `IO::TimeoutError` if it is
     # not within *timeout*.
     def wait_closed(timeout : Time::Span? = nil) : CloseInfo
-      wait(@over, timeout) || raise IO::TimeoutError.new("The session is not closed")
+      WebTransport.wait(@over, timeout) || raise IO::TimeoutError.new("The session is not closed")
       close_info || raise "BUG: no close info"
     end
 
@@ -368,7 +425,7 @@ module WebTransport
     #
     # A server also tells this to all clients in `Server#close`.
     def drain : Nil
-      write_capsule(DRAIN_SESSION, Bytes.empty) unless closed?
+      write_capsule(HTTP3::Capsule.new(DRAIN_SESSION, Bytes.empty)) unless closed?
     rescue IO::Error
       # Then there is no need any more.
     end
@@ -382,7 +439,7 @@ module WebTransport
     # Waits until the session is `#draining?`, or over. Returns false if it does not
     # happen within *timeout*.
     def wait_draining(timeout : Time::Span? = nil) : Bool
-      wait(@draining, timeout)
+      WebTransport.wait(@draining, timeout)
     end
 
     # :nodoc:
@@ -399,7 +456,7 @@ module WebTransport
       info = CloseInfo.new(code, reason, local: true)
       finish(info) do |begun|
         next cancel(HTTP3::ErrorCode::RequestCancelled) unless begun
-        write_capsule(CLOSE_SESSION, info.to_slice)
+        write_capsule(HTTP3::Capsule.new(CLOSE_SESSION, info.to_slice))
         @tunnel.close_write
       rescue IO::Error
         # It does not read, or is gone.
@@ -439,24 +496,10 @@ module WebTransport
 
     # Waits until the peer has ended its side too.
     private def wait_done : Nil
-      return if wait(@done, @config.close_timeout)
+      return if WebTransport.wait(@done, @config.close_timeout)
       @tunnel.reset(ErrorCode::SESSION_GONE)
       @tunnel.stop_sending(ErrorCode::SESSION_GONE)
       @done.receive?
-    end
-
-    # Waits until *event*, which is a channel that is closed.
-    private def wait(event : Channel(Nil), timeout : Time::Span?) : Bool
-      unless timeout
-        event.receive?
-        return true
-      end
-      select
-      when event.receive?
-        true
-      when timeout(timeout)
-        false
-      end
     end
 
     # Makes the application see that the session is over, and runs the block, which
@@ -478,12 +521,13 @@ module WebTransport
         @incoming.each_value(&.close)
         @datagrams.close
         @draining.close
+        @flow_control.try(&.close)
         streams.each(&.abandon(ErrorCode::SESSION_GONE))
       end
     end
 
     private def receive_capsules : Nil
-      reader = HTTP3::Capsule::Reader.new(@tunnel, types: CAPSULES)
+      reader = HTTP3::Capsule::Reader.new(@tunnel, types: known_capsules)
       reader.each do |capsule|
         case capsule.type
         when HTTP3::Capsule::DATAGRAM then @datagrams.push(capsule.value) unless closed?
@@ -491,6 +535,10 @@ module WebTransport
         when DRAIN_SESSION
           raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "WT_DRAIN_SESSION with a value") unless capsule.value.empty?
           @draining.close
+        when .in?(PROHIBITED)
+          raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "Capsule 0x#{capsule.type.to_s(16)} is of HTTP/2")
+        else
+          @flow_control.try(&.receive(capsule))
         end
       end
       # This means the same as the code 0.
@@ -498,12 +546,35 @@ module WebTransport
     rescue error : HTTP3::StreamError
       Log.debug(exception: error) { "The peer violated the protocol" }
       finish(CloseInfo.new(local: true, error: error)) { }
-      @tunnel.reset(HTTP3::ErrorCode::MessageError)
-      @tunnel.stop_sending(HTTP3::ErrorCode::MessageError)
+      code = error.code == ErrorCode::FLOW_CONTROL_ERROR ? error.code : HTTP3::ErrorCode::MessageError
+      @tunnel.reset(code)
+      @tunnel.stop_sending(code)
     rescue error : IO::Error
       finish(CloseInfo.new(error: error)) { }
     ensure
       conclude
+    end
+
+    private def known_capsules : Array(UInt64)
+      known = CAPSULES.to_a
+      known.concat(PROHIBITED) if @draft.reliable?
+      known.concat(FlowControl::CAPSULES) if @flow_control
+      known
+    end
+
+    # Tells the peer about limits, until there is nothing new.
+    private def send_limits : Nil
+      while capsule = @flow_control.try(&.next_capsule)
+        write_capsule(capsule)
+      end
+    rescue error : HTTP3::StreamError
+      # The peer has not kept to them.
+      fail(error, error.code)
+    rescue error : IO::TimeoutError
+      # Without that the session would get stuck.
+      fail(error, ErrorCode::SESSION_GONE)
+    rescue IO::Error
+      # The session is over.
     end
 
     private def receive_close(value) : Nil
@@ -521,8 +592,8 @@ module WebTransport
       @done.close
     end
 
-    private def write_capsule(type, value) : Nil
-      @tunnel_mutex.synchronize { HTTP3::Capsule.new(type, value).to_io(@tunnel) }
+    private def write_capsule(capsule) : Nil
+      @tunnel_mutex.synchronize { capsule.to_io(@tunnel) }
     end
 
     # Keeps capsules apart from each other.

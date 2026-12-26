@@ -40,16 +40,46 @@ module WebTransport
 
   # How a `Stream` shares the connection with others.
   alias Priority = QUIC::Priority
+
+  # Waits until *event*, which is a channel that is closed. Returns false if that does not
+  # happen in time.
+  #
+  # :nodoc:
+  def self.wait(event : Channel(Nil), limit : Time::Span | Time::Instant | Nil) : Bool
+    unless limit
+      event.receive?
+      return true
+    end
+    select
+    when event.receive?
+      true
+    when timeout(limit.is_a?(Time::Instant) ? left(limit) : limit)
+      false
+    end
+  end
+
+  # How much time is left until *deadline*. Nil if there is none.
+  #
+  # :nodoc:
+  def self.left(deadline : Time::Instant) : Time::Span
+    Math.max(deadline - Time.instant, Time::Span::ZERO)
+  end
+
+  # :nodoc:
+  def self.left(deadline : Nil) : Nil
+  end
 end
 
 require "./web-transport/errors/*"
 require "./web-transport/error_code"
+require "./web-transport/draft"
 require "./web-transport/protocol_list"
 require "./web-transport/config"
 require "./web-transport/origin_policy"
 require "./web-transport/certificate_hashes"
 require "./web-transport/stats"
 require "./web-transport/close_info"
+require "./web-transport/flow_control"
 require "./web-transport/stream"
 require "./web-transport/datagram_queue"
 require "./web-transport/session"

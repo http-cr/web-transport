@@ -12,7 +12,8 @@ module WebTransport
   #
   # Sessions that share a connection also share its limits. How many streams the peer may
   # open is one of them, so a session that does not take or end its streams can hold up the
-  # others.
+  # others, unless `Config#session_streams_bidi`, `Config#session_streams_uni` and
+  # `Config#session_window` are smaller.
   #
   # If the connection ends, the next session gets a new one. That a server has disappeared
   # without a word, because its machine was restarted, for example, is noticed when a

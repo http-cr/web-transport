@@ -19,6 +19,11 @@ def config : WebTransport::Config
   config
 end
 
+# One without draft 17.
+def old_config : WebTransport::Config
+  config(&.http3.quic.reliable_resets=(false))
+end
+
 # Runs the block with a server that calls *handler* for every request, and its port.
 def with_server(handler : WebTransport::Request ->, config = config(), *, origins = WebTransport::OriginPolicy.same_host,
                 context = Fixtures.server_context, http = nil, host = "127.0.0.1", &)

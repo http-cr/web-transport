@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 #
-# Tests this shard against aioquic in both directions.
+# Tests this shard against aioquic (draft 2) and webtransport-go (draft 16) in both
+# directions.
 #
-#     tools/interop.sh CLIENT SERVER [PORT]
+#     tools/interop.sh CLIENT SERVER [GO [PORT]]
 #
-# CLIENT and SERVER are the compiled tools/interop_client.cr and tools/server.cr.
-# aioquic has to be installed for $PYTHON (python3). Fails unless every scenario of
-# every run passes.
+# CLIENT and SERVER are the compiled tools/interop_client.cr and tools/server.cr, and GO is
+# tools/interop_go. Without it, or if it is empty, only aioquic is used, because the drafts
+# after 7 need an ngtcp2 with reliable resets. aioquic has to be installed for $PYTHON
+# (python3). Fails unless every scenario of every run passes.
 set -euo pipefail
 
-[ $# -ge 2 ] || { echo "usage: tools/interop.sh CLIENT SERVER [PORT]" >&2; exit 2; }
-client="$1" server="$2" port="${3:-24100}"
+[ $# -ge 2 ] || { echo "usage: tools/interop.sh CLIENT SERVER [GO [PORT]]" >&2; exit 2; }
+client="$1" server="$2" go="${3:-}" port="${4:-24100}"
 python="${PYTHON:-python3}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 certificates="$root/spec/fixtures"
@@ -52,13 +54,21 @@ run() {
   stop
 }
 
-run "Crystal client, aioquic server" 11 \
+run "Crystal client, aioquic server" 12 \
   "$python" "$aioquic" server 127.0.0.1 "$port" "$certificates/server.crt" "$certificates/server.key" -- \
-  "$client" 127.0.0.1 "$port" "$certificates/ca.crt"
+  "$client" 127.0.0.1 "$port" "$certificates/ca.crt" 2
 run "aioquic client, Crystal server" 22 \
   "$server" 127.0.0.1 "$((port + 1))" "$certificates/server.crt" "$certificates/server.key" -- \
   "$python" "$aioquic" client 127.0.0.1 "$((port + 1))" "$certificates/ca.crt"
-run "Crystal client, Crystal server" 11 \
+run "Crystal client, Crystal server" 12 \
   "$server" 127.0.0.1 "$((port + 2))" "$certificates/server.crt" "$certificates/server.key" -- \
-  "$client" 127.0.0.1 "$((port + 2))" "$certificates/ca.crt"
+  "$client" 127.0.0.1 "$((port + 2))" "$certificates/ca.crt" newest
+if [ -n "$go" ]; then
+  run "Crystal client, webtransport-go server" 12 \
+    "$go" server 127.0.0.1 "$((port + 3))" "$certificates/server.crt" "$certificates/server.key" -- \
+    "$client" 127.0.0.1 "$((port + 3))" "$certificates/ca.crt" 16
+  run "webtransport-go client, Crystal server" 16 \
+    "$server" 127.0.0.1 "$((port + 4))" "$certificates/server.crt" "$certificates/server.key" -- \
+    "$go" client 127.0.0.1 "$((port + 4))" "$certificates/ca.crt"
+fi
 echo "All interoperability tests passed"

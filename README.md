@@ -4,7 +4,8 @@
 servers for web pages and other clients, and a client. A session between them has any number of
 streams, which are ordinary `IO`s, and unreliable datagrams.
 
-Current versions of Chrome and Firefox work with it, and are part of its tests, as is aioquic. See
+Current versions of Chrome and Firefox work with it, and are part of its tests, as are aioquic and
+webtransport-go. See
 [Compatibility](#compatibility) for what that means, and [Limitations](#limitations) for what is
 missing.
 
@@ -193,31 +194,70 @@ it is opened until it is over and `#accept_stream` has returned it, so none is e
 too many, the peer has to wait. Streams that nobody reads make their sender wait, but not others. Datagrams
 that nobody receives are dropped, the oldest first, and `Session#stats` counts them.
 
+Since draft 15, each session has limits of its own, too. By default they are as large as those of the
+connection. With smaller ones, a session that does not read cannot hold up the others:
+
+```crystal
+config = WebTransport::Config.new
+config.session_window = 1_000_000 # bytes in all streams that were not read yet
+config.session_streams_bidi = 20
+config.session_streams_uni = 20
+```
+
 All methods can be called from any fiber, also in parallel execution contexts.
+
+### Keys
+
+`Session#export_keying_material` derives secrets from the TLS handshake that only both sides know, and
+that are different in every session:
+
+```crystal
+def key(session : WebTransport::Session) : Bytes
+  session.export_keying_material("my application", size: 32)
+end
+```
 
 ## Compatibility
 
 WebTransport over HTTP/3 is still a draft, whose versions do not understand each other. This shard
-speaks these, and offers both at once:
+speaks these, offers all of them at once, and uses the newest that the other side knows (`Session#draft`):
 
 | Draft | Setting | Used by |
 | --- | --- | --- |
-| [draft-ietf-webtrans-http3-02](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-02) | `0x2b603742` = 1 | Chrome, Firefox, aioquic |
+| [draft-ietf-webtrans-http3-17](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-17) | `0x20b8933b` = 1 | this shard |
+| [16](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-16), 15 | `0x2c7cf000` = 1 | [webtransport-go](https://github.com/quic-go/webtransport-go) |
 | [07](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-07) to 09 | `0xc671706a` = `Config#max_sessions` | |
-
-The settings do not say exactly that, because other drafts have the same ones:
-
-* 03 to 06 use `0x2b603742`, too. Nothing was tested with these.
-* 10 to 12 use `0xc671706a`, too. **They are not supported**, although their peers see an offer. They also
-  require the transport parameter `reset_stream_at`, which this shard does not send, so peers that follow
-  these drafts can tell.
-* From 13 on the settings are different, and not sent.
+| [02](https://datatracker.ietf.org/doc/html/draft-ietf-webtrans-http3-02) | `0x2b603742` = 1 | Chrome, Firefox, aioquic |
 
 In December 2026, Chrome 159 and Firefox 162 speak nothing but draft 2. The newest draft was 17.
 
-**Drafts 10 and later** require reliable resets
-(`RESET_STREAM_AT`), which ngtcp2 1.27 does not have. Without them it is not possible either to count what
-their flow control for sessions needs.
+**Drafts 15 to 17 need an ngtcp2 with reliable resets**
+([RESET_STREAM_AT](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-11)). No
+released version has them, but the one that `shards install` builds does. It builds one if the system has
+none; if yours has, run `NGTCP2_BUNDLED=1 shards install`. Otherwise only the older drafts are offered. So they
+are if `config.http3.quic.reliable_resets` is false.
+
+They bring these, which do not work with older drafts:
+
+* Each session has limits of its own for streams and data, see [Limits](#limits).
+* The peer learns of every stream, even if it is reset at once. `Stream#reset` can also promise that the
+  first bytes arrive:
+
+```crystal
+def give_up(stream : WebTransport::Stream, header : String) : Nil
+  stream.reset(1_u32, reliable_size: header.bytesize)
+end
+```
+
+The settings of the older ones do not say exactly which draft it is, because others have the same:
+
+* 03 to 06 use `0x2b603742`, too. Nothing was tested with these.
+* 10 to 12 use `0xc671706a`, too. **They are not supported**, although their peers see an offer.
+* 13 and 14 have a setting of their own, which is not sent.
+
+Draft 16 is tested with webtransport-go, including resets and the limits of sessions. Draft 17 differs
+from it in the setting and the code of one error. It is tested between both sides of this shard, and byte by
+byte against the text, but not yet with another implementation.
 
 These parts of later drafts work with draft 2, too: application protocols
 (`WT-Available-Protocols` and `WT-Protocol`), `WT_DRAIN_SESSION`, limited buffering of streams that arrive
@@ -233,9 +273,8 @@ What we have found about browsers:
 
 ## Limitations
 
-* If a stream is reset right after it was opened, the peer may never see it. That is what
-  `RESET_STREAM_AT` is for.
-* Sessions of a connection share its limits. One that leaves many streams open keeps the peer from opening
+* With the drafts before 15, a stream that is reset right after it was opened may never be seen by the peer.
+* With these, sessions of a connection also share all of its limits. One that leaves many streams open keeps the peer from opening
   others, also in other sessions. And data that nobody reads holds up all others when it exceeds
   `QUIC::Config#memory_limit`. Close all streams, or use a connection for each session.
 * There is no time limit for datagrams that wait to be sent, but only for received ones. How many wait is
@@ -243,9 +282,11 @@ What we have found about browsers:
 * Datagrams that are lost on the way are not counted. Those that arrive, but are dropped before they get to
   a session, are counted for the whole connection (`Stats#connection_datagrams_dropped`).
 * `sendOrder` of browsers has no equal; there are 8 levels of priority.
-* There is no export of keying material, and no WebTransport over HTTP/2.
-* On x86-64 Linux, the garbage collector of Crystal 1.22 can get stuck in programs with
-  thousands of fibers that allocate several megabytes in one piece. Set the environment
+* Data counts for the limit of a session as soon as it is written, even if it waits because its stream is
+  stuck.
+* There is no WebTransport over HTTP/2.
+* The garbage collector of Crystal 1.22 can get stuck in programs that have had thousands of
+  fibers and allocate 8 megabytes or more in one piece. Set the environment
   variable `GC_MAXIMUM_HEAP_SIZE` for servers, for example to `4G`. See
   [quic](https://github.com/http-cr/quic#concurrency).
 
@@ -260,7 +301,8 @@ SPEC_THREADS=4 crystal spec
 The specs need the `openssl` command. The tools test and measure more; CI runs all of them:
 
 * `tools/browser.cr` uses a server in Chrome or Firefox in many ways: `browser chrome`
-* `tools/interop.sh` tests both sides against aioquic, also with what has broken servers before
+* `tools/interop.sh` tests both sides against aioquic and webtransport-go, also with what has broken servers
+  before
 * `tools/soak.cr` looks for leaks and races while thousands of sessions come and go
 * `tools/benchmark.cr` measures speed, and what idle sessions cost, and fails if it is far off
 

@@ -4,6 +4,19 @@ module Raw
   # The settings of a peer with draft 2: extended CONNECT, datagrams, and WebTransport.
   SETTINGS = {0x08 => 1, 0x33 => 1, 0x2b603742 => 1}
 
+  # Those of draft 17, without limits for sessions.
+  SETTINGS_V17 = {0x08 => 1, 0x33 => 1, 0x20b8933b => 1}
+
+  # Those of draft 17, with generous limits.
+  LIMITED = {0x08 => 1, 0x33 => 1, 0x20b8933b => 1, 0x2b61 => 1_000_000, 0x2b64 => 100, 0x2b65 => 100}
+
+  MAX_DATA             = 0x190b4d3d
+  MAX_STREAMS_BIDI     = 0x190b4d3f
+  MAX_STREAMS_UNI      = 0x190b4d40
+  DATA_BLOCKED         = 0x190b4d41
+  STREAMS_BLOCKED_BIDI = 0x190b4d43
+  STREAMS_BLOCKED_UNI  = 0x190b4d44
+
   CLOSE_SESSION = 0x2843
   DRAIN_SESSION = 0x78ae
 
@@ -31,6 +44,16 @@ module Raw
     frame(CLOSE_SESSION, value.to_slice)
   end
 
+  # What draft 17 needs of QUIC.
+  def self.reliable : QUIC::Config
+    QUIC::Config.new.tap(&.reliable_resets=(true))
+  end
+
+  # A capsule with a number, in a frame.
+  def self.limit(type : Int, value : Int) : Bytes
+    data(frame(type, varint(value)))
+  end
+
   # Without the dynamic table, and without checking anything.
   def self.headers(fields : Enumerable({String, String})) : Bytes
     io = IO::Memory.new
@@ -43,8 +66,8 @@ module Raw
   end
 
   # The request for a session.
-  def self.connect(*added, path = "/") : Bytes
-    fields = [{":method", "CONNECT"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", path}, {":protocol", "webtransport"}]
+  def self.connect(*added, path = "/", protocol = "webtransport") : Bytes
+    fields = [{":method", "CONNECT"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", path}, {":protocol", protocol}]
     added.each { |field| fields << field }
     headers(fields)
   end
@@ -115,8 +138,8 @@ module Raw
     end
 
     # Requests a session, and returns its stream after the server has accepted it.
-    def connect(*headers, path = "/") : QUIC::Stream
-      stream = open(BIDI, Raw.connect(*headers, path: path))
+    def connect(*headers, path = "/", protocol = "webtransport") : QUIC::Stream
+      stream = open(BIDI, Raw.connect(*headers, path: path, protocol: protocol))
       Raw.read_headers(stream)[":status"].should eq "200"
       stream
     end
@@ -156,8 +179,8 @@ module Raw
 
   # Runs the block with the port of a server that has *settings*, and calls *handler* with
   # the connection. It tells the client that it goes away when *leave* is closed.
-  def self.serve(handler : QUIC::Session ->, *, settings = SETTINGS, leave : Channel(Nil)? = nil, &)
-    server = QUIC::Server.new(Fixtures.server_context)
+  def self.serve(handler : QUIC::Session ->, *, settings = SETTINGS, leave : Channel(Nil)? = nil, quic = QUIC::Config.new, &)
+    server = QUIC::Server.new(Fixtures.server_context, config: quic)
     server.handle("h3") do |session|
       control = session.open_stream(:unidirectional)
       control.write(join(varint(0), self.settings(settings)))

@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Without a limit, the garbage collector of Crystal 1.22 can get stuck on x86-64. See
-  # the README.
+  # Without a limit, the garbage collector of Crystal 1.22 can get stuck. See the
+  # README.
   GC_MAXIMUM_HEAP_SIZE: 4G
 
 jobs:
@@ -84,10 +84,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Test against aioquic
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Linux'
+        with:
+          go-version-file: tools/interop_go/go.mod
+          cache-dependency-path: tools/interop_go/go.sum
+      # The ngtcp2 of Homebrew has no reliable resets, which webtransport-go needs.
+      - name: Build the webtransport-go peer
+        if: runner.os == 'Linux'
+        run: go build -C tools/interop_go -o "$PWD/bin/interop_go" .
+      - name: Test against aioquic and webtransport-go
         run: |
           python -m pip install -r tools/requirements.txt
-          PYTHON=python tools/interop.sh bin/interop_client bin/server
+          PYTHON=python tools/interop.sh bin/interop_client bin/server "$(ls bin/interop_go 2>/dev/null || true)"
       # Both are installed on the runner. The tool fails if they are not.
       - name: Test with Chrome
         if: matrix.browsers

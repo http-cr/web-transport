@@ -320,6 +320,7 @@ describe WebTransport::Session do
     config.http3.quic.max_connection_window = 20_000
     config.http3.quic.stream_window = 20_000
     config.http3.quic.max_stream_window = 20_000
+    config.session_window = 1_000_000
   end
 
   it "tells the peer what is urgent before all data of streams" do

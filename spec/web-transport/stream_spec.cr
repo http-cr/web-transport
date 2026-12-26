@@ -309,6 +309,7 @@ describe WebTransport::Stream do
       config.http3.quic.connection_window = 20_000
       config.http3.quic.max_connection_window = 20_000
       config.http3.quic.memory_limit = 0
+      config.session_window = 1_000_000
     end
     with_session(server_config) do |client, server|
       blocker, far = stream_pair(client, server)

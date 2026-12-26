@@ -209,7 +209,7 @@ describe WebTransport::Server do
     end
   end
 
-  it "offers drafts 2 and 7 to 9" do
+  it "offers all drafts that it can speak" do
     with_server(idle_handler, config(&.max_sessions=(3))) do |port|
       Raw::Client.open(port) do |client|
         while stream = client.session.accept_stream(LIMIT)
@@ -225,8 +225,14 @@ describe WebTransport::Server do
           settings[id] = HTTP3::Varint.read(io)
         end
         settings.select({0x08_u64, 0x33_u64, 0x2b603742_u64, 0xc671706a_u64}).should eq({0x08 => 1, 0x33 => 1, 0x2b603742 => 1, 0xc671706a => 3})
-        # Not what it cannot do.
-        settings.keys.&({0x20b8933b_u64, 0x2c7cf000_u64, 0x14e9cd29_u64, 0x2b61_u64, 0x2b64_u64, 0x2b65_u64}.to_a).should be_empty
+        newer = settings.select({0x20b8933b_u64, 0x2c7cf000_u64, 0x2b61_u64, 0x2b64_u64, 0x2b65_u64})
+        if Ngtcp2.reset_stream_at?
+          newer.should eq({0x20b8933b => 1, 0x2c7cf000 => 1, 0x2b61 => 16_777_216, 0x2b64 => 128, 0x2b65 => 128})
+        else
+          newer.should be_empty
+        end
+        # Those of drafts in between.
+        settings.has_key?(0x14e9cd29_u64).should be_false
       end
     end
   end

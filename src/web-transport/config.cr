@@ -19,6 +19,20 @@ module WebTransport
       end
     end
 
+    # Same, for one whose default follows from others.
+    private macro derived(name, default, condition)
+      @{{ name }} : Int32?
+
+      def {{ name }} : Int32
+        @{{ name }} || {{ default }}
+      end
+
+      def {{ name }}=(value : Int32)
+        raise ArgumentError.new("{{ name }} out of range: #{value}") unless {{ condition }}
+        @{{ name }} = value
+      end
+    end
+
     # The settings of HTTP/3, and of QUIC below it. What peers can make this side
     # hold is mostly limited there:
     #
@@ -30,6 +44,9 @@ module WebTransport
     #   of streams.
     # * `QUIC::Config#datagram_send_queue` is how many datagrams can wait to be sent
     #   before `Session#send_datagram` does.
+    #
+    # `QUIC::Config#reliable_resets?` is on if the ngtcp2 library can do it. Drafts
+    # 15 to 17 need that, so they are not offered without.
     getter http3 : HTTP3::Config
 
     # How many sessions a client may have at a time on one connection. More are
@@ -41,6 +58,18 @@ module WebTransport
     # because they have overtaken the request for it. More are rejected, and so are
     # those whose session does not come within `HTTP3::Config#header_timeout`.
     setting early_streams, Int32, 32, !value.negative?
+
+    # Since draft 15: how much data of all streams of a session the peer may send before the
+    # application reads some. With less than `QUIC::Config#max_connection_window`, which is
+    # the default, a session that does not read leaves something for the others.
+    derived session_window, http3.quic.max_connection_window, value.positive?
+
+    # Since draft 15: how many bidirectional streams the peer may have open in a session. By
+    # default that is `QUIC::Config#max_streams_bidi`, which limits all sessions together.
+    derived session_streams_bidi, http3.quic.max_streams_bidi, !value.negative?
+
+    # Same, for unidirectional streams, and `QUIC::Config#max_streams_uni`.
+    derived session_streams_uni, http3.quic.max_streams_uni, !value.negative?
 
     # How many datagrams of a session wait for `Session#receive_datagram`, before
     # the oldest are dropped.
@@ -61,6 +90,8 @@ module WebTransport
       @http3 = HTTP3::Config.new
       # What browsers offer too.
       @http3.quic.max_streams_uni = 128
+      # Without support for it this does nothing.
+      @http3.quic.reliable_resets = true
     end
 
     # Copies the configuration, including that of HTTP/3.

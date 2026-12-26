@@ -26,9 +26,22 @@ module WebTransport
   class Stream < IO
     getter session : Session
     @quic : QUIC::Stream
+    # How much of the stream is not from the application, if this side has opened it.
+    @header_size : Int32
+
+    # *header* is what the stream has to begin with. `#begin` sends it.
+    #
+    # :nodoc:
+    def initialize(@session, @quic, @header : Bytes = Bytes.empty)
+      @header_size = @header.size
+      if flow_control = @session.flow_control
+        @quic.meter = FlowControl::Meter.new(flow_control, @quic.kind, @header_size.to_i64)
+      end
+    end
 
     # :nodoc:
-    def initialize(@session, @quic)
+    def begin : Nil
+      translate(write_timeout) { @quic.write(@header) }
     end
 
     # The ID, which is unique in the connection, and the same for both sides.
@@ -68,9 +81,38 @@ module WebTransport
     end
 
     # Copies *slice*, to be sent as soon as possible. Waits while
-    # `QUIC::Config#send_buffer_size` bytes could not be sent yet.
+    # `QUIC::Config#send_buffer_size` bytes could not be sent yet, or the peer allows no more
+    # data in the session.
     def write(slice : Bytes) : Nil
-      translate(write_timeout) { @quic.write(slice) }
+      flow_control = @session.flow_control
+      return translate(write_timeout) { @quic.write(slice) } unless flow_control
+      loop do
+        slice += translate(write_timeout) { write_some(slice, flow_control) }
+        break if slice.empty?
+      end
+    end
+
+    # Writes some of *slice*, if it is not empty, and returns how much.
+    private def write_some(slice, flow_control) : Int32
+      deadline = nil
+      loop do
+        change = nil
+        size = @quic.write_some(slice) do |room|
+          taken, change = flow_control.take_data(room)
+          taken
+        end
+        return size unless change
+        deadline ||= write_timeout.try { |timeout| Time.instant + timeout }
+        next if WebTransport.wait(change, deadline)
+        raise IO::TimeoutError.new("Write timed out")
+      end
+    end
+
+    # How many bytes `#write` has taken so far. If it raises, for example after
+    # `#write_timeout`, this tells how much of the data was written nevertheless. After the
+    # stream was reset, by either side, only what was sent counts.
+    def bytes_written : Int64
+      Math.max(@quic.bytes_written - @header_size, 0_i64)
     end
 
     # Does nothing: written data is sent without it.
@@ -81,16 +123,24 @@ module WebTransport
     # still be read. Does nothing if this side has ended already.
     def close_write : Nil
       @quic.close_write
+      wake_writers
+    end
+
+    # Those who wait until more data is allowed do not notice otherwise.
+    private def wake_writers : Nil
+      @session.flow_control.try(&.wake_writers)
     end
 
     # Gives up sending, and forgets data that was not sent yet. The application of the
     # peer gets *code*. Does not affect the other direction, and nothing at all if the
     # peer has received everything, or asked to stop.
     #
-    # If the peer has not received the beginning of the stream yet, it may never learn
-    # that there was one.
-    def reset(code : UInt32 = 0_u32) : Nil
-      @quic.reset(ErrorCode.to_http3(code))
+    # Since draft 15, the first *reliable_size* bytes that were written still arrive, and the
+    # peer always learns that there was a stream, unless it asks to stop. With older ones
+    # there is no such promise. Raises `ArgumentError` if less was written.
+    def reset(code : UInt32 = 0_u32, *, reliable_size : Int = 0) : Nil
+      raise ArgumentError.new("Negative reliable_size") if reliable_size < 0
+      @quic.reset(ErrorCode.to_http3(code), reliable_size: @header_size + reliable_size)
     end
 
     # Asks the peer to stop sending, and forgets data that was not read yet. The
@@ -108,6 +158,7 @@ module WebTransport
     def close : Nil
       @quic.stop_sending(ErrorCode.to_http3(0_u32)) if @quic.readable? && !@quic.closed?
       @quic.close
+      wake_writers
     end
 
     # Waits until the stream is over in both directions: until the peer has received
@@ -131,6 +182,8 @@ module WebTransport
     #
     # :nodoc:
     def abandon(code : UInt64) : Nil
+      # `#begin` may not have written it yet.
+      @quic.reset(code, reliable_size: Math.min(@quic.bytes_written, @header_size)) if @quic.writable?
       Stream.refuse(@quic, code)
     end
 

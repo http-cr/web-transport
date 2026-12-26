@@ -147,7 +147,7 @@ describe WebTransport::Client do
 
   it "does not exceed the number of sessions that the server allows" do
     with_server(idle_handler, config(&.max_sessions=(2))) do |port|
-      client = new_client(port)
+      client = new_client(port, config: old_config)
       first = client.connect
       client.connect
       expect_raises(WebTransport::Error, "only 2 sessions") { client.connect }

@@ -15,6 +15,9 @@ context.certificate_chain = certificate
 context.private_key = key
 config = WebTransport::Config.new
 config.http3.quic.max_connections = 1000
+# So small that tests reach them.
+config.session_window = 60_000
+config.session_streams_bidi = config.session_streams_uni = 10
 server = WebTransport::Server.new(context, config: config) { |request| Service.call(request) }
 server.bind(host, port.to_i)
 Process.on_terminate { server.close(Time::Span::ZERO) }

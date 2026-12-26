@@ -43,27 +43,49 @@ module WebTransport
         @mutex.synchronize { @entries.values }
       end
 
-      # Checks that the peer supports WebTransport. Raises `Error` if not.
-      def check_peer(timeout : Time::Span) : Nil
+      # What the peer announced. Raises `Error` if it does not support datagrams.
+      private def peer_settings(timeout : Time::Span) : HTTP3::Settings
         settings = @connection.peer_settings(timeout)
-        unless settings[ENABLED]? == 1 || settings[MAX_SESSIONS]?.try(&.positive?)
-          raise Error.new("The peer does not support WebTransport, or not a common version")
-        end
         size = @connection.session.peer_transport_params.try(&.max_datagram_frame_size)
         raise Error.new("The peer does not support datagrams") unless settings.datagrams? && size && size > 0
+        settings
+      end
+
+      # Which of the drafts before 15 a peer with these *settings* speaks.
+      private def old_draft(settings) : Draft?
+        if settings[MAX_SESSIONS]?.try(&.positive?)
+          Draft::V7
+        elsif settings[ENABLED]? == 1
+          Draft::V2
+        end
+      end
+
+      # The newest draft that the peer has announced. If there is none, it speaks the final
+      # version, whose clients announce nothing, and for which 17 has to do.
+      private def announced_draft(settings) : Draft
+        return Draft::V17 if settings[ENABLED_V17]? == 1
+        return Draft::V16 if settings[ENABLED_V16]?.try(&.positive?)
+        old_draft(settings) || Draft::V17
+      end
+
+      # Draft 17 has changed this.
+      def misplaced_frame_error : HTTP3::ErrorCode | UInt64
+        settings = @connection.peer_settings?
+        newest = @extension.reliable? && (settings.nil? || announced_draft(settings).v17?)
+        newest ? HTTP3::ErrorCode::FrameUnexpected : HTTP3::ErrorCode::FrameError
       end
 
       # Servers
 
       def accept_connect(request : HTTP3::ConnectRequest) : Nil
-        begin
-          check_peer(config.http3.header_timeout)
+        draft = begin
+          requested_draft(request)
         rescue error : Error | IO::TimeoutError
           raise HTTP3::StreamError.new(HTTP3::ErrorCode::MessageError, "Request without WebTransport", cause: error)
         end
         origins = request.headers.get?("Origin") || [] of String
         allowed = origins.size <= 1 && @extension.origins.allows?(origins.first?, request.head.authority)
-        question = Request.new(self, request)
+        question = Request.new(self, request, draft)
         reserve(question)
         begin
           allowed ? handle(question) : question.reject(:forbidden)
@@ -73,9 +95,28 @@ module WebTransport
         end
       end
 
+      # Raises `Error` if the client has not announced what it needs for its request.
+      private def requested_draft(request) : Draft
+        settings = peer_settings(config.http3.header_timeout)
+        unless request.protocol == PROTOCOL_V15
+          draft = old_draft(settings) || raise Error.new("The client has not announced WebTransport")
+          return request.headers.has_key?("Sec-Webtransport-Http3-Draft02") ? Draft::V2 : draft
+        end
+        raise Error.new("The client does not support reliable resets") unless @connection.session.reliable_resets?
+        announced_draft(settings).v16? ? Draft::V16 : Draft::V17
+      end
+
+      # How many sessions the connection can have at a time, if the next one is of *draft*.
+      private def max_sessions(draft) : Int32
+        # Without that a session could take everything from the others.
+        return 1 if draft.reliable? && !FlowControl.enabled?(@connection.peer_settings)
+        config.max_sessions
+      end
+
       private def reserve(request : Request) : Nil
+        limit = max_sessions(request.draft)
         reserved = @mutex.synchronize do
-          next false if @extension.closing? || @entries.size >= config.max_sessions
+          next false if @extension.closing? || @entries.size >= limit
           @entries[request.id] = request
           true
         end
@@ -114,8 +155,8 @@ module WebTransport
       # Both
 
       # Makes *tunnel* a session that has begun.
-      def start(tunnel : HTTP3::Tunnel, protocol : String?) : Session
-        session = Session.new(@connection, tunnel, config, begun: true) { |ended| release(ended.id) }
+      def start(tunnel : HTTP3::Tunnel, protocol : String?, draft : Draft) : Session
+        session = Session.new(@connection, tunnel, config, draft: draft, begun: true) { |ended| release(ended.id) }
         register(session)
         session.start(protocol)
         session
@@ -228,23 +269,11 @@ module WebTransport
       def connect(authority : String, resource : String, headers : HTTP::Headers, protocols : Enumerable(String), deadline : Time::Instant,
                   dedicated : Bool) : Session
         connection = @connection.as(HTTP3::ClientConnection)
-        giving_up_silent(connection) do
-          check_peer(left(deadline))
-          settings = connection.peer_settings
-          # Draft 2 has no setting beside its own for that.
-          unless settings[ENABLED]? == 1 || settings.connect_protocol?
-            raise Error.new("The server does not support extended CONNECT")
-          end
-          limit = settings[MAX_SESSIONS]?
-          if limit && limit > 0
-            # Also counts those that the server has not accepted yet.
-            raise Error.new("The server allows only #{limit} sessions at a time") if entries.size >= limit
-          else
-            headers["Sec-Webtransport-Http3-Draft02"] = "1"
-          end
-        end
-        tunnel = connection.connect(PROTOCOL, authority: authority, path: resource, headers: headers, check_settings: false, timeout: left(deadline))
-        session = Session.new(connection, tunnel, config, begun: false) do |ended|
+        draft = giving_up_silent(connection) { choose_draft(connection, peer_settings(left(deadline))) }
+        headers["Sec-Webtransport-Http3-Draft02"] = "1" if draft.v2?
+        token = draft.reliable? ? PROTOCOL_V15 : PROTOCOL
+        tunnel = connection.connect(token, authority: authority, path: resource, headers: headers, check_settings: false, timeout: left(deadline))
+        session = Session.new(connection, tunnel, config, draft: draft, begun: false) do |ended|
           release(ended.id)
           connection.close if dedicated
         end
@@ -259,6 +288,56 @@ module WebTransport
           raise info ? SessionClosed.new(info) : error
         end
         session
+      end
+
+      # The newest that the server supports. Raises `Error` if there is none, or the server
+      # allows no further session.
+      private def choose_draft(connection, settings) : Draft
+        offered = reliable_offered?(connection, settings)
+        draft = offered && reliable_possible?(connection, settings) ? announced_draft(settings) : usable_old_draft(settings)
+        unless draft
+          raise Error.new(missing(settings)) unless offered
+          connection.close(ErrorCode::REQUIREMENTS_NOT_MET, "No extended CONNECT, or no reliable resets")
+          raise Error.new("The server offers WebTransport, but not all that it needs")
+        end
+        limit = allowed_sessions(draft, settings)
+        # Also counts those that the server has not accepted yet.
+        raise Error.new("The server allows only #{limit} sessions at a time") if limit && entries.size >= limit
+        draft
+      end
+
+      private def reliable_offered?(connection, settings) : Bool
+        value = settings[ENABLED_V17]? || 0_u64
+        if value > 1
+          connection.close(HTTP3::ErrorCode::SettingsError, "SETTINGS_WT_ENABLED is #{value}")
+          raise Error.new("The server has the invalid setting SETTINGS_WT_ENABLED = #{value}")
+        end
+        @extension.reliable? && (value == 1 || settings[ENABLED_V16]?.try(&.positive?) || false)
+      end
+
+      private def reliable_possible?(connection, settings) : Bool
+        settings.connect_protocol? && connection.session.reliable_resets?
+      end
+
+      private def usable_old_draft(settings) : Draft?
+        return old_draft(settings) if settings.connect_protocol?
+        # Draft 2 has no setting beside its own for that.
+        Draft::V2 if settings[ENABLED]? == 1
+      end
+
+      private def missing(settings) : String
+        return "The server does not support extended CONNECT" if old_draft(settings)
+        "The server does not support WebTransport, or not a common version"
+      end
+
+      # How many sessions the server allows. Nil if it does not say.
+      private def allowed_sessions(draft, settings) : UInt64?
+        case draft
+        in .v2? then nil
+        in .v7? then settings[MAX_SESSIONS]?
+        in .v16?, .v17?
+          FlowControl.enabled?(settings) ? nil : 1_u64
+        end
       end
 
       # Runs the block, which waits for the server. If it takes too long, and nothing at all

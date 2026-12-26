@@ -27,7 +27,10 @@ module WebTransport
     getter settled = Channel(Nil).new
 
     # :nodoc:
-    def initialize(@handler : Extension::Handler, @connect : HTTP3::ConnectRequest)
+    getter draft : Draft
+
+    # :nodoc:
+    def initialize(@handler : Extension::Handler, @connect : HTTP3::ConnectRequest, @draft)
       # This is not a URI: `//host` is a path like any other.
       @path, _, @query = resource.partition('?')
       @protocols = ProtocolList.parse(headers.get?(ProtocolList::AVAILABLE).try(&.join(", ")) || "")
@@ -101,7 +104,7 @@ module WebTransport
       end
       answer
       headers["Sec-Webtransport-Http3-Draft"] = "draft02" if self.headers["Sec-Webtransport-Http3-Draft02"]?
-      @session = @handler.start(@connect.accept(headers), protocol)
+      @session = @handler.start(@connect.accept(headers), protocol, @draft)
     end
 
     # Rejects the session. Browsers do not tell the page why.
