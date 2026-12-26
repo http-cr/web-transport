@@ -1,17 +1,110 @@
 require "../spec_helper"
 
 describe "WebTransport review regressions" do
-  describe "FlowControl give_back after close (C1)" do
-    it "does not underflow on give_back_data or give_back_stream after close" do
+  describe "FlowControl give_back after close (C1 & Round 2 M1)" do
+    it "rejects take and ignores give_back after close" do
       settings = HTTP3::Settings.new(WebTransport::FlowControl.settings(config))
       fc = WebTransport::FlowControl.new(config, settings) { }
       fc.close
-      taken, ch = fc.take_data(1024)
-      taken.should eq 1024
-      ch.should be_nil
+      expect_raises(IO::Error, "Closed") { fc.take_data(1024) }
       fc.give_back_data(1024)
-      fc.take_stream(BIDI).should be_nil
+      expect_raises(IO::Error, "Closed") { fc.take_stream(BIDI) }
       fc.give_back_stream(BIDI)
+    end
+
+    it "grants remaining room below min_step once the peer reaches the current limit" do
+      server_config = config do |cfg|
+        cfg.session_window = 5000
+      end
+      flow = WebTransport::FlowControl.new(server_config, HTTP3::Settings.new(WebTransport::FlowControl.settings(server_config))) { }
+      # Peer sends and we read 40 bytes (< min_step = 78); no grant yet.
+      flow.data_received(40_i64, 40_i64)
+      flow.next_capsule.should be_nil
+      # Peer now uses the rest of the initial 5000-byte limit without us reading it yet.
+      flow.data_received(4960_i64, 0_i64)
+      capsule = flow.next_capsule.should_not be_nil
+      capsule.type.should eq WebTransport::FlowControl::MAX_DATA
+      HTTP3::Varint.read(IO::Memory.new(capsule.value, writable: false)).should eq 5040_u64
+    end
+
+    if Ngtcp2.reset_stream_at?
+      it "does not let blocked writers exceed the peer's session_window on close (Round 2 M1)" do
+        server_config = config do |cfg|
+          cfg.session_window = 1000
+        end
+        total_received = Atomic(Int64).new(0)
+        app = handler do |request|
+          session = request.accept
+          session.handle_streams do |stream|
+            # Wait until close before reading so client writers stay blocked on the 1000-byte window.
+            session.wait_closed(LIMIT)
+            begin
+              buf = Bytes.new(4096)
+              while (n = stream.read(buf)) > 0
+                total_received.add(n)
+              end
+            rescue IO::Error
+            end
+          end
+        end
+
+        with_server(app, server_config) do |port|
+          client = new_client(port)
+          begin
+            session = client.connect("/")
+            writers = Array.new(8) do
+              in_fiber do
+                s = session.open_stream
+                s.write(Bytes.new(8192, 0x77_u8))
+              rescue IO::Error
+              end
+            end
+            sleep 30.milliseconds
+            session.close
+            writers.each { |channel| receive(channel) }
+            total_received.get.should be <= 1000_i64
+          ensure
+            client.close
+          end
+        end
+      end
+
+      it "accepts non-minimal varint stream headers without violating session flow control (Round 2 M2)" do
+        server_config = config do |cfg|
+          cfg.session_window = 1000
+        end
+        received = Channel(Int32).new(1)
+        app = handler do |request|
+          session = request.accept
+          stream = session.accept_stream(UNI, timeout: LIMIT).should_not be_nil
+          received.send(stream.gets_to_end.bytesize)
+          stream.close
+          session.wait_closed(LIMIT)
+        end
+
+        with_server(app, server_config) do |port|
+          Raw::Client.open(port, settings: Raw::LIMITED, quic: Raw.reliable) do |raw|
+            connect = raw.connect(protocol: WebTransport::Extension::PROTOCOL_V15)
+            # Send a uni stream whose type (0x54) and session ID (0) are encoded
+            # as non-minimal 8-byte QUIC varints (16 header bytes total), plus
+            # exactly 1000 payload bytes matching session_window.
+            s = raw.session.open_stream(:unidirectional)
+            header = Bytes[
+              0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54,
+              0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ]
+            s.write(header)
+            s.write(Bytes.new(1000, 0x33_u8))
+            s.close_write
+            receive(received).should eq 1000
+            # Session must still be open and grant more data room (no WT_FLOW_CONTROL_ERROR).
+            type, value = Raw.read_capsule(connect)
+            type.should eq Raw::MAX_DATA
+            HTTP3::Varint.read(IO::Memory.new(value, writable: false)).should eq 2000_u64
+            s.close
+          end
+        end
+      end
     end
 
     if Ngtcp2.reset_stream_at?
@@ -166,11 +259,18 @@ describe "WebTransport review regressions" do
       client = new_client(port)
       begin
         session = client.connect("/")
-        4.times do
+        opened = Array.new(4) do
           s = session.open_stream(timeout: LIMIT)
-          s.reset(1_u32)
-          s.stop_sending(1_u32)
-          s.close
+          s.write_byte(0_u8) unless Ngtcp2.reset_stream_at?
+          s
+        end
+        # Without RESET_STREAM_AT, wait until the stream headers reach the server
+        # before resetting so the reset doesn't drop the header itself.
+        eventually { active.get == 4 } unless Ngtcp2.reset_stream_at?
+        opened.each do |stream|
+          stream.reset(1_u32)
+          stream.stop_sending(1_u32)
+          stream.close
         end
         eventually { active.get == 4 }
         sleep 20.milliseconds

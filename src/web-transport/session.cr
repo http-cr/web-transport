@@ -158,7 +158,12 @@ module WebTransport
     private def wait_allowed(kind, deadline) : Nil
       loop do
         check_open
-        return unless change = @flow_control.try(&.take_stream(kind))
+        change = begin
+          @flow_control.try(&.take_stream(kind))
+        rescue IO::Error
+          raise SessionClosed.new(wait_closed)
+        end
+        return unless change
         next if WebTransport.wait(change, deadline)
         raise IO::TimeoutError.new("The peer allows no further stream in this session")
       end
@@ -208,6 +213,9 @@ module WebTransport
     # To handle all streams, use `#each_stream` or `#handle_streams` instead of a loop: a
     # variable that is assigned in a loop is the same one every time, so if a fiber
     # started there uses it, it may get the stream of a later round.
+    #
+    # If *hold* is true, the stream continues to count against the peer's stream
+    # limit even if it was already reset, until the caller closes or releases it.
     def accept_stream(kind : StreamKind = StreamKind::Bidirectional, *, timeout : Time::Span? = nil, hold : Bool = false) : Stream?
       queue = incoming(kind)
       stream = if timeout
@@ -228,6 +236,9 @@ module WebTransport
 
     # Calls the block with every stream of this *kind* that the peer opens, until the
     # session is over. The next one has to wait until the block returns.
+    #
+    # If *hold* is true, each stream continues to count against the peer's stream
+    # limit until the caller closes or releases it.
     #
     # ```
     # server = WebTransport::Server.new(OpenSSL::SSL::Context::Server.new) do |request|
@@ -453,18 +464,25 @@ module WebTransport
     #
     # Returns when the peer has confirmed this, or after `Config#close_timeout`.
     def close(code : UInt32 = 0_u32, reason : String = "") : Nil
+      deadline = Time.instant + @config.close_timeout
       info = CloseInfo.new(code, reason, local: true)
       finish(info) do |begun|
         next cancel(HTTP3::ErrorCode::RequestCancelled) unless begun
         @tunnel_mutex.synchronize do
-          HTTP3::Capsule.new(CLOSE_SESSION, info.to_slice).to_io(@tunnel)
-          @tunnel.close_write
+          remaining = deadline - Time.instant
+          if remaining <= Time::Span::ZERO
+            @tunnel.reset(ErrorCode::SESSION_GONE)
+          else
+            @tunnel.write_timeout = remaining
+            HTTP3::Capsule.new(CLOSE_SESSION, info.to_slice).to_io(@tunnel)
+            @tunnel.close_write
+          end
         end
       rescue IO::Error
         # It does not read, or is gone.
         @tunnel.reset(ErrorCode::SESSION_GONE)
       end
-      wait_done
+      wait_done(deadline)
     end
 
     # Ends the session because of *error*. The peer gets *code* of HTTP/3.
@@ -497,8 +515,9 @@ module WebTransport
     end
 
     # Waits until the peer has ended its side too.
-    private def wait_done : Nil
-      return if WebTransport.wait(@done, @config.close_timeout)
+    private def wait_done(deadline : Time::Instant = Time.instant + @config.close_timeout) : Nil
+      remaining = deadline - Time.instant
+      return if remaining.positive? && WebTransport.wait(@done, remaining)
       @tunnel.reset(ErrorCode::SESSION_GONE)
       @tunnel.stop_sending(ErrorCode::SESSION_GONE)
       @done.receive?

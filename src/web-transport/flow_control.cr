@@ -75,8 +75,7 @@ module WebTransport
 
     private def take(allowance, size) : {Int32, Channel(Nil)?}
       @mutex.synchronize do
-        # Whoever wants something will soon notice that the session is over.
-        next {size, nil} if @closed
+        raise IO::Error.new("Closed stream") if @closed
         taken = allowance.take(size)
         next {taken, nil} if taken > 0
         send_later
@@ -120,6 +119,12 @@ module WebTransport
     # A stream of the peer is over.
     def stream_released(kind : StreamKind) : Nil
       count(window(kind), 0, 1, "streams")
+    end
+
+    # *rejected* streams of the peer were refused before the session existed.
+    def streams_rejected(kind : StreamKind, rejected : Int32) : Nil
+      return unless rejected > 0
+      count(window(kind), rejected.to_i64, rejected.to_i64, "streams")
     end
 
     private def window(kind) : Window

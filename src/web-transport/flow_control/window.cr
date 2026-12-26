@@ -30,10 +30,12 @@ module WebTransport
       end
 
       # Whether to tell the peer that it can have more. The less it has left, the smaller
-      # the steps.
+      # the steps. If the peer has reached the current limit, grant any remaining room
+      # immediately so it can never deadlock below *min_step*.
       def due? : Bool
         return false if exceeded?
         step = @taken + @size - @granted
+        return step > 0 if @arrived == @granted
         step >= Math.max(Math.min(@granted - @arrived, @size // 2), @min_step)
       end
 

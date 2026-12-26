@@ -62,14 +62,8 @@ module WebTransport
             @bytes = 0_i64
             counts
           end
-          bidi.times do
-            flow_control.stream_received(StreamKind::Bidirectional)
-            flow_control.stream_released(StreamKind::Bidirectional)
-          end
-          uni.times do
-            flow_control.stream_received(StreamKind::Unidirectional)
-            flow_control.stream_released(StreamKind::Unidirectional)
-          end
+          flow_control.streams_rejected(StreamKind::Bidirectional, bidi)
+          flow_control.streams_rejected(StreamKind::Unidirectional, uni)
           flow_control.data_received(bytes, bytes) if bytes > 0
         end
       end
@@ -255,13 +249,28 @@ module WebTransport
       end
 
       # Gives *session* the streams that have waited for it, and all others to come.
-      def register(session : Session, *, from_pending : Bool = false) : Nil
+      def register(session : Session, & : ->) : Nil
         early, tally = @mutex.synchronize do
-          @pending_connects -= 1 if from_pending
+          @pending_connects -= 1
+          yield
           settle(@entries[session.id]?)
           @entries[session.id] = session
           {take_early(session.id), @rejected_early.delete(session.id)}
         end
+        finish_register(session, early, tally)
+      end
+
+      # :ditto:
+      def register(session : Session) : Nil
+        early, tally = @mutex.synchronize do
+          settle(@entries[session.id]?)
+          @entries[session.id] = session
+          {take_early(session.id), @rejected_early.delete(session.id)}
+        end
+        finish_register(session, early, tally)
+      end
+
+      private def finish_register(session, early, tally) : Nil
         if tally && (flow_control = session.flow_control)
           tally.attach(flow_control)
         end
@@ -313,7 +322,9 @@ module WebTransport
         return unless id = session_id(stream)
         # Sessions are requests, which are bidirectional streams of the client.
         raise HTTP3::ConnectionError.new(HTTP3::ErrorCode::IdError, "Stream for the impossible session #{id}") unless id % 4 == 0
-        header_size = (HTTP3::Varint.size(type) + HTTP3::Varint.size(id)).to_i64
+        # Exact wire length of the stream type + session ID, even for non-minimal
+        # varint encodings, without counting bytes lost before a reset.
+        header_size = stream.read_offset
 
         early = nil
         tally = nil
@@ -401,8 +412,7 @@ module WebTransport
             connection.close if dedicated
           end
           # The server can open streams before its answer arrives.
-          register(session, from_pending: true)
-          pending = false
+          register(session) { pending = false }
         ensure
           @mutex.synchronize { @pending_connects -= 1 } if pending
         end
