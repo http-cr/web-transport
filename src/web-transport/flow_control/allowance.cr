@@ -28,7 +28,7 @@ module WebTransport
 
       def give_back(size : Int) : Nil
         @used -= size
-        wake
+        wake(keep_wanted: size == 0)
       end
 
       # Raises `HTTP3::StreamError` if *limit* is not higher than before.

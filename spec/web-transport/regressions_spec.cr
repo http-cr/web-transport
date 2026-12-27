@@ -12,6 +12,17 @@ describe "WebTransport review regressions" do
       fc.give_back_stream(BIDI)
     end
 
+    it "preserves a pending DATA_BLOCKED capsule across a zero-byte give_back_data" do
+      peer = config(&.session_window=(100))
+      settings = HTTP3::Settings.new(WebTransport::FlowControl.settings(peer))
+      fc = WebTransport::FlowControl.new(config, settings) { }
+      fc.take_data(100).first.should eq 100
+      fc.take_data(10).first.should eq 0
+      fc.give_back_data(0)
+      capsule = fc.next_capsule.should_not be_nil
+      capsule.type.should eq WebTransport::FlowControl::DATA_BLOCKED
+    end
+
     it "grants remaining room below min_step once the peer reaches the current limit" do
       server_config = config do |cfg|
         cfg.session_window = 5000
