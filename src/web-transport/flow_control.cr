@@ -208,9 +208,10 @@ module WebTransport
       end
     end
 
-    # Makes those who wait for data to be allowed try again.
+    # Makes those who wait for data to be allowed try again. Preserves `@wanted`
+    # so a pending `DATA_BLOCKED` for credit-blocked streams is not dropped.
     def wake_writers : Nil
-      @mutex.synchronize { @data.wake }
+      @mutex.synchronize { @data.wake(keep_wanted: true) }
     end
 
     # The session is over, and nothing counts any more. Wakes all who wait.

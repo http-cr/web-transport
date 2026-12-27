@@ -50,8 +50,8 @@ module WebTransport
       end
 
       # Makes everybody who waits try again.
-      def wake : Nil
-        @wanted = false
+      def wake(*, keep_wanted : Bool = false) : Nil
+        @wanted = false unless keep_wanted
         @change.try(&.close)
         @change = nil
       end

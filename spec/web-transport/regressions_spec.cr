@@ -214,6 +214,82 @@ describe "WebTransport review regressions" do
           end
         end
       end
+
+      it "wakes a writer waiting for session credit on local reset and peer stop_sending" do
+        server_config = config(&.session_window=(4096))
+        release = Channel(Nil).new
+        stop_second = Channel(WebTransport::Stream).new(2)
+        app = handler do |request|
+          session = request.accept
+          session.handle_streams do |stream|
+            tag = stream.read_byte
+            if tag == 1_u8
+              stop_second.send(stream)
+            end
+            release.receive?
+          end
+        end
+
+        with_server(app, server_config) do |port|
+          client = new_client(port)
+          begin
+            session = client.connect("/")
+            # Exhaust the entire session_window with an unread stream.
+            holder = session.open_stream
+            holder.write(Bytes.new(4096, 0xaa_u8))
+
+            # 1. Local reset wakes a blocked writer immediately.
+            s1 = session.open_stream
+            err1 = Channel(Exception?).new(1)
+            spawn do
+              begin
+                s1.write(Bytes.new(64, 0xbb_u8))
+                err1.send(nil)
+              rescue ex
+                err1.send(ex)
+              end
+            end
+            sleep 30.milliseconds
+            s1.reset(3_u32)
+            receive(err1).should be_a(IO::Error)
+            s1.close
+
+            # 2. Peer STOP_SENDING wakes a blocked writer immediately.
+            s2 = session.open_stream
+            # Ensure the server receives the stream open (header + tag) without consuming credit
+            # after holder already filled it: open s2 before holder fills the last byte instead.
+            s2.close
+            holder.close
+            session.close
+
+            # Fresh session for peer STOP_SENDING case: let s2 send 1 tag byte, then holder fills the rest.
+            session2 = client.connect("/")
+            s2 = session2.open_stream
+            s2.write_byte(1_u8)
+            peer_s2 = receive(stop_second)
+            holder2 = session2.open_stream
+            holder2.write(Bytes.new(4095, 0xaa_u8))
+            err2 = Channel(Exception?).new(1)
+            spawn do
+              begin
+                s2.write(Bytes.new(64, 0xcc_u8))
+                err2.send(nil)
+              rescue ex
+                err2.send(ex)
+              end
+            end
+            sleep 30.milliseconds
+            peer_s2.stop_sending(9_u32)
+            receive(err2).should be_a(WebTransport::StopSending)
+            s2.close
+            holder2.close
+            session2.close
+          ensure
+            release.close
+            client.close
+          end
+        end
+      end
     end
 
     if Ngtcp2.reset_stream_at?
