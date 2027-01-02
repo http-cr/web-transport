@@ -25,7 +25,7 @@ module WebTransport
   #
   # By default the certificate of the server has to be for the host, and issued by an
   # authority that the system trusts. To trust another one, pass a TLS context, which
-  # must not be used for anything else.
+  # can have other uses too, but must not be changed while it is in use.
   #
   # To trust particular certificates instead, whatever their name and issuer, pass their
   # *certificate_hashes*. This is `serverCertificateHashes` of browsers: SHA-256 hashes of
