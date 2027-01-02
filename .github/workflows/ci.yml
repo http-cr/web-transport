@@ -48,7 +48,7 @@ jobs:
             crystal: latest
             threads: 3
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
         with:
           crystal: ${{ matrix.crystal }}
@@ -81,10 +81,10 @@ jobs:
           bin/soak 2000 1
           bin/soak 6000 ${{ matrix.threads }}
       - run: bin/benchmark
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: runner.os == 'Linux'
         with:
           go-version-file: tools/interop_go/go.mod
@@ -113,7 +113,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: crystal-lang/install-crystal@v1
       - run: |
           sudo apt-get update

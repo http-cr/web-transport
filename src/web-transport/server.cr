@@ -25,8 +25,8 @@ module WebTransport
     @extension : Extension
     @http3 : HTTP3::Server
 
-    # *context* has the certificate. It is changed for HTTP/3, so do not use it for
-    # anything else, like HTTPS over TCP.
+    # *context* has the certificate. It can also be used for other servers, and for
+    # HTTPS over TCP. Do not change it while it is in use.
     #
     # *http* handles ordinary requests. By default they are answered with status 404.
     #
